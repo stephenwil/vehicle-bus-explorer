@@ -1,0 +1,481 @@
+// Vehicle Bus Explorer — Common Viewing App Controller
+// Unifies all 9 military vehicle packs (and future Typhoon/F-35/Ranger packs)
+// in one shared 3D + protocol simulation shell.
+
+import { BUS_META, PROV_META } from '../core/bus_protocols.js';
+import { BusSimEngine } from '../core/sim_engine.js';
+import { getVehiclePack, listVehiclePacks } from '../vehicles/index.js';
+import { BusViewport3D } from '../scene/viewport.js';
+import { renderCrewDisplay } from './display_canvas.js';
+import { renderFrameDecoder, resetDecoderFlip } from './decoder_view.js';
+import { renderWireAndTiming } from './wire_scope.js';
+
+const $ = (id) => document.getElementById(id);
+
+const sim = new BusSimEngine();
+const packs = listVehiclePacks();
+const qs = new URLSearchParams(location.search);
+
+let currentPackId = qs.get('vehicle') && packs.some(p => p.id === qs.get('vehicle')) ? qs.get('vehicle') : 'uh60';
+let currentVariantId = qs.get('variant') || null;
+let activeTab = 'display';
+let selectedNodeId = null;
+let selectedBusId = null;
+let logFilterProto = 'ALL';
+let logFilterErr = false;
+
+// Active scenario state
+let activeScenario = null;
+let scenarioStepIdx = 0;
+
+// ── 3D Viewport ──────────────────────────────────────────────────────────────
+const viewport = new BusViewport3D($('glCanvas'), $('labelLayer'), (nodeId) => {
+  selectedNodeId = nodeId;
+  showTab('inspector');
+  renderInspector();
+});
+
+window.addEventListener('resize', () => viewport.resize());
+
+// ── Vehicle & Variant Selectors ──────────────────────────────────────────────
+function populateVehicleSelect() {
+  const air = packs.filter(p => p.domain === 'air');
+  const ground = packs.filter(p => p.domain === 'ground');
+  $('selVehicle').innerHTML = `
+    <optgroup label="Air Platforms (${air.length})">
+      ${air.map(p => `<option value="${p.id}">${p.name}</option>`).join('')}
+    </optgroup>
+    <optgroup label="Ground Platforms (${ground.length})">
+      ${ground.map(p => `<option value="${p.id}">${p.name}</option>`).join('')}
+    </optgroup>
+  `;
+  $('selVehicle').value = currentPackId;
+}
+
+function populateVariantSelect(pack) {
+  $('selVariant').innerHTML = pack.variants.map(v => `<option value="${v.id}">${v.name}</option>`).join('');
+  if (!currentVariantId || !pack.variants.some(v => v.id === currentVariantId)) {
+    currentVariantId = pack.variants[0].id;
+  }
+  $('selVariant').value = currentVariantId;
+}
+
+const appHandle = {
+  selectVariant(variantId) {
+    currentVariantId = variantId;
+    loadActiveVehicle(false);
+  },
+  showTab(tab) {
+    showTab(tab);
+  },
+};
+
+function loadActiveVehicle(resetScenario = true) {
+  if (resetScenario) stopScenario();
+  const pack = getVehiclePack(currentPackId);
+  populateVariantSelect(pack);
+
+  sim.loadVehicle(pack, currentVariantId);
+  viewport.loadConfig(sim.config);
+  viewport.resize();
+
+  selectedNodeId = sim.config.nodes[0]?.id || null;
+  selectedBusId = sim.config.buses[0]?.id || null;
+  viewport.setSelectedNode(selectedNodeId);
+
+  // Header subtitle & URL sync
+  $('subTitle').textContent = `${sim.config.variant.role} · ${sim.config.buses.length} live buses · ${sim.config.nodes.length} LRUs · ${sim.config.power.standard}`;
+  const u = new URLSearchParams(location.search);
+  u.set('vehicle', currentPackId);
+  u.set('variant', currentVariantId);
+  history.replaceState(null, '', '?' + u.toString());
+
+  buildLegend();
+  renderControls();
+  renderFaults();
+  renderScenarios();
+  renderInspector();
+  renderBusLog(true);
+  renderDecoder();
+  renderWire();
+  renderCrewDisplay($('mfdCanvas'), $('freshBody'), sim);
+}
+
+// ── Bus Legend (Interactive 3D Layer Toggles) ────────────────────────────────
+function buildLegend() {
+  const activeProtos = [...new Set(sim.config.buses.map(b => b.protocol))];
+  $('busLegend').innerHTML = activeProtos.map(p => {
+    const m = BUS_META[p];
+    const hidden = viewport.hiddenProtocols.has(p);
+    return `<button class="lg ${hidden ? 'off' : ''}" data-proto="${p}" type="button" title="${m.medium}">
+      <i style="background:${m.color}"></i>${m.short} <span>${m.rateLabel}</span>
+    </button>`;
+  }).join('');
+
+  $('busLegend').querySelectorAll('.lg').forEach(btn => {
+    btn.onclick = () => {
+      const p = btn.dataset.proto;
+      const nowHidden = !btn.classList.contains('off');
+      btn.classList.toggle('off', nowHidden);
+      viewport.setProtocolVisible(p, !nowHidden);
+    };
+  });
+}
+
+// ── Tabs ─────────────────────────────────────────────────────────────────────
+function showTab(tab) {
+  activeTab = tab;
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+  document.querySelectorAll('.pane').forEach(p => p.classList.toggle('on', p.id === 'pane-' + tab));
+  if (tab === 'log') renderBusLog(true);
+  if (tab === 'decoder') renderDecoder();
+  if (tab === 'wire') renderWire();
+  if (tab === 'inspector') renderInspector();
+  if (tab === 'display') renderCrewDisplay($('mfdCanvas'), $('freshBody'), sim);
+}
+
+document.querySelectorAll('#tabs button').forEach(b => {
+  b.onclick = () => showTab(b.dataset.tab);
+});
+
+// ── Controls Pane ────────────────────────────────────────────────────────────
+function renderControls() {
+  const c = sim.config;
+  const provBadges = Object.values(PROV_META).map(p => `<span class="pill" style="color:${p.css};border-color:${p.css}" title="${p.long}">${p.label}</span>`).join('');
+  let html = `
+    <div class="card">
+      <h3>Active Platform & Variant Delta</h3>
+      <div class="kv">
+        <span>Platform</span><span>${c.pack.name} (${c.pack.category})</span>
+        <span>Variant</span><span><b>${c.variant.name}</b></span>
+        <span>Architecture</span><span>${c.pack.architecture}</span>
+        <span>Power Rail</span><span>${c.power.standard} · ${c.power.capacity} ${c.power.unit}</span>
+      </div>
+      <div class="delta-box">${c.variant.deltaNote}</div>
+      <div class="dl-row">${c.pack.datalinks.map(d => `<span class="dl-chip">${d}</span>`).join('')}</div>
+    </div>
+    <div class="card">
+      <h3>Live Vehicle Controls (Feeds Layer 1–3 Buses)</h3>
+      <div class="ctrl-list">
+  `;
+
+  for (const ctrl of c.pack.controls) {
+    if (ctrl.type === 'range') {
+      const val = sim.plant[ctrl.key] ?? 0;
+      html += `<label class="ctrl-range">
+        <span>${ctrl.label}</span>
+        <input type="range" data-ckey="${ctrl.key}" min="${ctrl.min}" max="${ctrl.max}" step="${ctrl.step}" value="${val}">
+        <output id="out-${ctrl.key}">${val}${ctrl.unit || ''}</output>
+      </label>`;
+    } else if (ctrl.type === 'toggle') {
+      const on = !!sim.plant[ctrl.key];
+      html += `<button class="b ctrl-tog ${on ? 'on' : ''}" data-tkey="${ctrl.key}" type="button">${ctrl.label}: <b>${on ? 'ON' : 'OFF'}</b></button>`;
+    }
+  }
+
+  html += `</div></div>
+    <div class="card">
+      <h3>Provenance Key (Matches Typhoon / F-35 / Ranger)</h3>
+      <div>${provBadges}</div>
+      <p class="note" style="margin-top:6px">Wire protocols (1553B odd parity, ARINC 429 SSM/parity, ISO 11898 CAN CRC-15 & bit stuffing, 1760E Word 31 checkword, IEEE 802.3 CRC-32) follow published standards; ICD message IDs and schedules are illustrative for engineering exploration.</p>
+    </div>`;
+
+  $('pane-controls').innerHTML = html;
+
+  $('pane-controls').querySelectorAll('input[data-ckey]').forEach(inp => {
+    inp.oninput = () => {
+      const k = inp.dataset.ckey;
+      const v = Number(inp.value);
+      sim.setControl(k, v);
+      const cDef = sim.config.pack.controls.find(x => x.key === k);
+      const out = $('out-' + k);
+      if (out) out.textContent = `${v}${cDef?.unit || ''}`;
+    };
+  });
+  $('pane-controls').querySelectorAll('button[data-tkey]').forEach(btn => {
+    btn.onclick = () => {
+      const k = btn.dataset.tkey;
+      const nv = !sim.plant[k];
+      sim.setControl(k, nv);
+      btn.classList.toggle('on', nv);
+      btn.querySelector('b').textContent = nv ? 'ON' : 'OFF';
+    };
+  });
+}
+
+// ── Bus Log Pane ─────────────────────────────────────────────────────────────
+function renderBusLog(force = false) {
+  if (!force && activeTab !== 'log') return;
+  const rows = sim.log.filter(f => {
+    if (logFilterErr && f.ok) return false;
+    if (logFilterProto !== 'ALL' && f.protocol !== logFilterProto) return false;
+    return true;
+  }).slice(0, 75);
+
+  $('logBody').innerHTML = rows.map(f => {
+    if (f.isSystem) {
+      return `<tr class="ev">
+        <td class="mono">${f.ts.toFixed(3)}</td>
+        <td><span class="badge" style="border-color:#f59e0b;color:#f59e0b">${f.tag}</span></td>
+        <td colspan="4">${f.summary}</td>
+      </tr>`;
+    }
+    const m = BUS_META[f.protocol] || { color: '#94a3b8', short: f.protocol };
+    const cls = f.isError ? 'err' : f.isFailover ? 'warn-row' : (sim.selectedFrame?.seq === f.seq ? 'hl' : '');
+    return `<tr class="${cls}" data-seq="${f.seq}">
+      <td class="mono">${f.ts.toFixed(3)}</td>
+      <td><span class="badge" style="border-color:${m.color};color:${m.color}">${m.short}${f.isFailover ? '·B' : ''}</span></td>
+      <td class="mono">${f.src}→${(f.dst[0] || 'ALL')}</td>
+      <td class="mono">${f.headerLabel}</td>
+      <td class="d">${f.summary}</td>
+      <td><button class="dec-btn" data-dec="${f.seq}" type="button">Decode</button></td>
+    </tr>`;
+  }).join('');
+
+  $('logBody').querySelectorAll('button[data-dec]').forEach(btn => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const seq = Number(btn.dataset.dec);
+      const found = sim.log.find(x => x.seq === seq);
+      if (found) {
+        sim.selectedFrame = found;
+        resetDecoderFlip();
+        showTab('decoder');
+      }
+    };
+  });
+}
+
+// ── Decoder Pane ─────────────────────────────────────────────────────────────
+function renderDecoder() {
+  renderFrameDecoder($('decoderBox'), sim.selectedFrame, renderDecoder);
+}
+
+// ── Wire & Timing Pane ───────────────────────────────────────────────────────
+function renderWire() {
+  renderWireAndTiming($('wireBusList'), $('scopeCanvas'), $('powerBox'), sim, selectedBusId, (busId) => {
+    selectedBusId = busId;
+    renderWire();
+  });
+}
+
+// ── Inspector Pane (Selected LRU) ────────────────────────────────────────────
+function renderInspector() {
+  const ns = sim.nodeState.get(selectedNodeId) || sim.nodeState.values().next().value;
+  if (!ns) return;
+  const prov = PROV_META[ns.prov || 'pub'];
+  const pBus = sim.busState.get(ns.primaryBus);
+  const statusStr = !ns.powered ? 'POWERED OFF' : ns.shed ? 'LOAD-SHED (PWR)' : ns.isolated ? 'ISOLATED (BABBLER)' : 'NOMINAL';
+  const stCls = (!ns.powered || ns.shed || ns.isolated) ? 'err' : 'ok';
+
+  const rxList = Array.from(ns.rxSignals.values());
+  const nodePills = sim.config.nodes.map(n =>
+    `<button class="b ${n.id === ns.id ? 'on' : ''}" data-nid="${n.id}" type="button">${n.short || n.id}</button>`
+  ).join('');
+
+  $('pane-inspector').innerHTML = `
+    <div class="card">
+      <h3>Select LRU / ECU Node</h3>
+      <div class="pill-wrap">${nodePills}</div>
+    </div>
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+        <h3 style="margin:0">${ns.name}</h3>
+        <span class="st ${stCls}">${statusStr}</span>
+      </div>
+      <div style="margin-bottom:6px">
+        <span class="pill" style="color:${prov.css};border-color:${prov.css}">${prov.label}</span>
+        <span class="pill" style="color:#94a3b8;border-color:#334155">LAYER ${ns.layer}</span>
+        ${ns.rt !== undefined ? `<span class="pill" style="color:#f59e0b;border-color:#f59e0b">1553 RT ${ns.rt}</span>` : ''}
+        ${ns.sa !== undefined ? `<span class="pill" style="color:#22c55e;border-color:#22c55e">J1939 SA 0x${ns.sa.toString(16).toUpperCase().padStart(2, '0')}</span>` : ''}
+      </div>
+      <p class="note">${ns.role}</p>
+      <div class="kv" style="margin-top:8px">
+        <span>Primary Bus</span><span>${pBus ? pBus.name : ns.primaryBus}</span>
+        <span>Power Draw</span><span>${ns.powerDraw || 0} ${sim.config.power.unit}</span>
+        <span>Counters (TX / RX / ERR)</span><span>${ns.txCount} / ${ns.rxCount} / ${ns.errCount}</span>
+      </div>
+      <div style="display:flex;gap:6px;margin-top:10px">
+        <button id="btnNodePwr" class="b ${!ns.powered ? 'err-btn' : ''}" type="button">${ns.powered ? '⚡ Power Off Node' : '🔌 Restore Node Power'}</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Live Signals Received by ${ns.short || ns.id}</h3>
+      <table class="t">
+        <thead><tr><th>Signal</th><th>Bus</th><th>Value</th><th>Age</th></tr></thead>
+        <tbody>
+          ${rxList.length ? rxList.map(r => {
+            const age = Math.max(0, (sim.simTime - r.ts) * 1000);
+            const stale = age > r.staleMs;
+            return `<tr class="${stale ? 'err' : ''}"><td>${r.label}</td><td>${r.protocol}</td><td class="mono">${r.formatted}</td><td class="mono">${Math.round(age)}ms</td></tr>`;
+          }).join('') : '<tr><td colspan="4" class="muted">Originator / controller node (TX primary)</td></tr>'}
+        </tbody>
+      </table>
+    </div>
+  `;
+
+  $('pane-inspector').querySelectorAll('button[data-nid]').forEach(b => {
+    b.onclick = () => {
+      selectedNodeId = b.dataset.nid;
+      viewport.setSelectedNode(selectedNodeId);
+      renderInspector();
+    };
+  });
+  const pwrBtn = $('btnNodePwr');
+  if (pwrBtn) {
+    pwrBtn.onclick = () => {
+      sim.toggleFault(`power_off:${ns.id}`);
+      renderInspector();
+      renderFaults();
+    };
+  }
+}
+
+// ── Faults & Scenarios Panes ─────────────────────────────────────────────────
+function renderFaults() {
+  const list = sim.config.faults;
+  $('faultGrid').innerHTML = list.map(f => {
+    const on = sim.activeFaults.has(f.id);
+    return `<button class="b fault-btn ${on ? 'err-btn' : ''}" data-fid="${f.id}" type="button">
+      <b>${on ? '● ' : ''}${f.label}</b>
+      <small>${f.cat} · ${f.effect}</small>
+    </button>`;
+  }).join('');
+
+  $('faultGrid').querySelectorAll('button[data-fid]').forEach(btn => {
+    btn.onclick = () => {
+      sim.toggleFault(btn.dataset.fid);
+      renderFaults();
+      renderWire();
+      renderInspector();
+    };
+  });
+}
+
+function renderScenarios() {
+  $('scenarioList').innerHTML = sim.config.scenarios.map(sc => `
+    <button class="b scen-btn ${activeScenario?.id === sc.id ? 'on' : ''}" data-sid="${sc.id}" type="button">
+      <b>▶ ${sc.name}</b>
+      <small>${sc.summary}</small>
+    </button>
+  `).join('');
+
+  $('scenarioList').querySelectorAll('button[data-sid]').forEach(btn => {
+    btn.onclick = () => startScenario(btn.dataset.sid);
+  });
+}
+
+function startScenario(sid) {
+  const sc = sim.config.scenarios.find(s => s.id === sid);
+  if (!sc) return;
+  activeScenario = sc;
+  scenarioStepIdx = 0;
+  applyScenarioStep();
+  renderScenarios();
+}
+
+function applyScenarioStep() {
+  if (!activeScenario) return;
+  const step = activeScenario.steps[scenarioStepIdx];
+  if (!step) { stopScenario(); return; }
+  if (step.action) step.action(sim, appHandle);
+  if (step.tab) showTab(step.tab);
+  renderFaults();
+  renderControls();
+
+  const bar = $('scenBanner');
+  bar.style.display = 'flex';
+  $('scenTitle').textContent = `${activeScenario.name} — Step ${scenarioStepIdx + 1}/${activeScenario.steps.length}: ${step.title}`;
+  $('scenText').textContent = step.text;
+  $('btnScenNext').textContent = scenarioStepIdx + 1 >= activeScenario.steps.length ? 'Finish ✓' : 'Next Step →';
+}
+
+function stopScenario() {
+  activeScenario = null;
+  scenarioStepIdx = 0;
+  $('scenBanner').style.display = 'none';
+  if (sim.config) renderScenarios();
+}
+
+// ── Top Toolbar Wiring ───────────────────────────────────────────────────────
+$('selVehicle').onchange = (e) => { currentPackId = e.target.value; currentVariantId = null; loadActiveVehicle(true); };
+$('selVariant').onchange = (e) => { currentVariantId = e.target.value; loadActiveVehicle(true); };
+$('selDil').onchange = (e) => { sim.timeDilation = Number(e.target.value); };
+$('btnPause').onclick = () => {
+  sim.paused = !sim.paused;
+  $('btnPause').textContent = sim.paused ? '▶ Run' : '❚❚ Pause';
+  $('btnPause').classList.toggle('on', sim.paused);
+};
+$('btnStep').onclick = () => {
+  if (!sim.paused) {
+    sim.paused = true;
+    $('btnPause').textContent = '▶ Run';
+    $('btnPause').classList.add('on');
+  }
+  sim.stepOneFrame();
+  renderBusLog(true);
+  renderCrewDisplay($('mfdCanvas'), $('freshBody'), sim);
+  renderWire();
+};
+$('btnXray').onclick = () => {
+  viewport.setXray(!viewport.xray);
+  $('btnXray').classList.toggle('on', viewport.xray);
+};
+$('btnLabels').onclick = () => {
+  viewport.showLabels = !viewport.showLabels;
+  $('btnLabels').classList.toggle('on', viewport.showLabels);
+};
+$('btnSpin').onclick = () => {
+  viewport.autoSpin = !viewport.autoSpin;
+  $('btnSpin').classList.toggle('on', viewport.autoSpin);
+};
+document.querySelectorAll('[data-cam]').forEach(b => {
+  b.onclick = () => viewport.setCameraPreset(b.dataset.cam);
+});
+$('btnRepairAll').onclick = () => {
+  sim.repairAllFaults();
+  renderFaults();
+  renderWire();
+  renderInspector();
+};
+$('logProtoFilter').onchange = (e) => { logFilterProto = e.target.value; renderBusLog(true); };
+$('logErrOnly').onchange = (e) => { logFilterErr = e.target.checked; renderBusLog(true); };
+$('btnScenNext').onclick = () => {
+  scenarioStepIdx++;
+  if (!activeScenario || scenarioStepIdx >= activeScenario.steps.length) stopScenario();
+  else applyScenarioStep();
+};
+$('btnScenExit').onclick = stopScenario;
+
+// ── Main 60fps Loop ──────────────────────────────────────────────────────────
+populateVehicleSelect();
+loadActiveVehicle(true);
+if (qs.get('scenario')) startScenario(qs.get('scenario'));
+
+let lastT = performance.now();
+let uiAccum = 0;
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastT) / 1000);
+  lastT = now;
+
+  sim.tick(dt);
+  viewport.render(sim, dt);
+
+  uiAccum += dt;
+  if (uiAccum >= 0.14) {
+    uiAccum = 0;
+    const totalTx = Array.from(sim.busState.values()).reduce((a, b) => a + b.txCount, 0);
+    const totalErr = Array.from(sim.busState.values()).reduce((a, b) => a + b.errCount, 0);
+    const faultsCount = sim.activeFaults.size;
+    $('hudStats').innerHTML = `t=${sim.simTime.toFixed(1)}s · <b>${totalTx}</b> frames · ${totalErr ? `<span style="color:#f87171">${totalErr} err</span>` : '0 err'} · ${faultsCount ? `<span style="color:#fbbf24">${faultsCount} fault(s)</span>` : 'NOMINAL'}`;
+
+    if (activeTab === 'display') renderCrewDisplay($('mfdCanvas'), $('freshBody'), sim);
+    else if (activeTab === 'log') renderBusLog(false);
+    else if (activeTab === 'wire') renderWire();
+    else if (activeTab === 'inspector') renderInspector();
+  }
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);

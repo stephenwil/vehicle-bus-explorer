@@ -1,0 +1,745 @@
+// Discrete-Event Multi-Bus Simulation Engine
+// Drives vehicle physics, periodic + event bus schedules, dual-redundant failover,
+// CAN TEC/REC bus-off confinement, gateway forwarding, MIL-STD-704/1275 load shedding,
+// bus-only received signal freshness, and 3D packet animations.
+
+import {
+  BUS_META,
+  encode1553,
+  encodeArinc429,
+  encodeJ1939,
+  encode1760,
+  encodeVictoryGbE,
+  encodeArinc818,
+} from './bus_protocols.js';
+import { resolveVariantConfig } from './pack_registry.js';
+
+export const MAX_LOG = 400;
+export const MAX_BUS_HISTORY = 48;
+
+export class BusSimEngine {
+  constructor() {
+    this.config = null;
+    this.simTime = 0;         // simulation seconds
+    this.paused = false;
+    this.timeDilation = 1;    // 1 = real-time, 10 = ÷10, 100 = ÷100, 1000 = ÷1000
+    this.frameSeq = 0;
+
+    this.plant = {};
+    this.busState = new Map();
+    this.nodeState = new Map();
+    this.schedule = [];
+    this.activeFaults = new Set();
+
+    this.log = [];            // newest first
+    this.busHistory = new Map();
+    this.receivedSignals = new Map(); // key: signalId -> { value, unit, busId, protocol, src, ts, staleMs, label }
+    this.activePackets = [];  // for 3D packet travel animation
+    this.selectedFrame = null;
+    this.listeners = new Set();
+    this._babbleAccum = 0;
+  }
+
+  onEvent(fn) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  emit(type, data) {
+    for (const fn of this.listeners) fn(type, data);
+  }
+
+  loadVehicle(pack, variantId) {
+    this.config = resolveVariantConfig(pack, variantId);
+    this.simTime = 0;
+    this.frameSeq = 0;
+    this.activeFaults.clear();
+    this.log = [];
+    this.receivedSignals.clear();
+    this.activePackets = [];
+    this.selectedFrame = null;
+    this._babbleAccum = 0;
+
+    // Initialize plant state from pack defaults
+    const isAir = pack.domain === 'air';
+    this.plant = {
+      running: true,
+      apuOn: false,
+      throttle: isAir ? 68 : 42,
+      collective: isAir ? 55 : 0,
+      pitch: 0,
+      roll: 0,
+      steer: 0,
+      turretAz: 0,
+      gunElev: 4,
+      radarOn: true,
+      masterArm: false,
+      apsArmed: true,
+      fuelPct: 84,
+      airspeedKt: isAir ? 135 : 0,
+      speedKph: isAir ? 0 : 48,
+      altitudeFt: isAir ? 1850 : 0,
+      headingDeg: 45,
+      engineRpm: isAir ? 100 : 1850,
+      torquePct: isAir ? 72 : 54,
+      storesRemaining: pack.defaultStores ?? 4,
+      lastFireTime: -99,
+      ...(pack.initialPlant || {}),
+    };
+
+    // Initialize bus states
+    this.busState.clear();
+    this.busHistory.clear();
+    for (const b of this.config.buses) {
+      this.busState.set(b.id, {
+        ...b,
+        meta: BUS_META[b.protocol],
+        activeChannel: 'A',
+        channelAOk: true,
+        channelBOk: b.redundant !== false,
+        shortCanH: false,
+        termAOk: true,
+        termBOk: true,
+        tec: 0,
+        rec: 0,
+        canMode: 'ERROR-ACTIVE', // ERROR-ACTIVE | ERROR-PASSIVE | BUS-OFF
+        switchFailed: false,
+        fiberCut: false,
+        txCount: 0,
+        errCount: 0,
+        busyUsWindow: 0,
+        utilPct: 0,
+        lastFrame: null,
+      });
+      this.busHistory.set(b.id, []);
+    }
+
+    // Initialize node states
+    this.nodeState.clear();
+    for (const n of this.config.nodes) {
+      this.nodeState.set(n.id, {
+        ...n,
+        powered: true,
+        isolated: false,
+        babbling: false,
+        shed: false,
+        txCount: 0,
+        rxCount: 0,
+        errCount: 0,
+        rxSignals: new Map(),
+      });
+    }
+
+    // Initialize periodic schedule with staggered phase offsets
+    this.schedule = this.config.messages.map((m, i) => ({
+      msg: m,
+      periodSec: (m.periodMs || 100) / 1000,
+      nextTime: (i * 0.017) % ((m.periodMs || 100) / 1000),
+    }));
+
+    // Seed initial burst so displays start populated cleanly on frame 1
+    for (let k = 0; k < 28; k++) {
+      this._advanceSim(0.025, false);
+    }
+    this.selectedFrame = this.log.find(f => !f.isSystem) || null;
+    this.emit('loaded', this.config);
+  }
+
+  setControl(key, value) {
+    this.plant[key] = value;
+    this.emit('control', { key, value });
+  }
+
+  // Trigger an on-demand event message (e.g. stores release, fire mission, APS cue)
+  triggerEventMessage(msgId) {
+    const entry = this.schedule.find(s => s.msg.id === msgId);
+    if (entry) {
+      this._transmitMessage(entry.msg, true);
+      return true;
+    }
+    // Or trigger first 1760E / weapons / GBE command message
+    const fallback = this.config.messages.find(m => m.protocol === '1760E' || m.isEvent);
+    if (fallback) {
+      this._transmitMessage(fallback, true);
+      return true;
+    }
+    return false;
+  }
+
+  // ── Fault Injection ────────────────────────────────────────────────────────
+  toggleFault(faultId, forceState = null) {
+    const active = forceState !== null ? forceState : !this.activeFaults.has(faultId);
+    if (active) this.activeFaults.add(faultId);
+    else this.activeFaults.delete(faultId);
+
+    this._recomputeFaultEffects(faultId, active);
+    this.emit('fault', { faultId, active });
+    return active;
+  }
+
+  repairAllFaults() {
+    this.activeFaults.clear();
+    for (const bs of this.busState.values()) {
+      bs.channelAOk = true;
+      bs.channelBOk = bs.redundant !== false;
+      bs.activeChannel = 'A';
+      bs.shortCanH = false;
+      bs.termAOk = true;
+      bs.termBOk = true;
+      bs.tec = 0;
+      bs.rec = 0;
+      bs.canMode = 'ERROR-ACTIVE';
+      bs.switchFailed = false;
+      bs.fiberCut = false;
+    }
+    for (const ns of this.nodeState.values()) {
+      ns.powered = true;
+      ns.isolated = false;
+      ns.babbling = false;
+      ns.shed = false;
+    }
+    this._pushSystemLog('REPAIR', 'All faults cleared; redundant buses, CAN error counters & load-shed rails restored.');
+    this.emit('fault', { faultId: 'REPAIR_ALL', active: false });
+  }
+
+  _recomputeFaultEffects(changedId, active) {
+    // Reset derived flags and re-apply all active faults cleanly
+    for (const bs of this.busState.values()) {
+      bs.channelAOk = true;
+      bs.channelBOk = bs.redundant !== false;
+      bs.shortCanH = false;
+      bs.termAOk = true;
+      bs.switchFailed = false;
+      bs.fiberCut = false;
+      if (!active && changedId === 'can_short') {
+        bs.tec = 0; bs.rec = 0; bs.canMode = 'ERROR-ACTIVE';
+      }
+    }
+    for (const ns of this.nodeState.values()) {
+      ns.babbling = false;
+      ns.shed = false;
+      // Preserve explicit node power-off only if still in activeFaults
+      ns.powered = !this.activeFaults.has(`power_off:${ns.id}`);
+      if (!this.activeFaults.has('babbler')) ns.isolated = false;
+    }
+
+    const bus1553 = this._findBusByProtocol('1553B');
+    const busCan = this._findBusByProtocol('J1939');
+    const busGbe = this._findBusByProtocol('GBE');
+    const bus818 = this._findBusByProtocol('ARINC818');
+    const bus1760 = this._findBusByProtocol('1760E');
+
+    if (this.activeFaults.has('cut_1553_a') && bus1553) {
+      bus1553.channelAOk = false;
+      if (bus1553.channelBOk) bus1553.activeChannel = 'B';
+    }
+    if (this.activeFaults.has('cut_1553_b') && bus1553) {
+      bus1553.channelBOk = false;
+    }
+    if (bus1553 && bus1553.channelAOk) bus1553.activeChannel = 'A';
+
+    if (this.activeFaults.has('can_short') && busCan) {
+      busCan.shortCanH = true;
+    }
+    if (this.activeFaults.has('can_term') && busCan) {
+      busCan.termAOk = false;
+    }
+    if (this.activeFaults.has('gbe_switch') && busGbe) {
+      busGbe.switchFailed = true;
+    }
+    if (this.activeFaults.has('fiber_cut') && bus818) {
+      bus818.fiberCut = true;
+    }
+    if (this.activeFaults.has('stores_cut') && bus1760) {
+      bus1760.channelAOk = false;
+      bus1760.channelBOk = false;
+    }
+    if (this.activeFaults.has('babbler')) {
+      const target = this.config.nodes.find(n => n.layer === 1 && !n.isController) || this.config.nodes[1];
+      if (target) {
+        const ns = this.nodeState.get(target.id);
+        ns.babbling = true;
+      }
+    }
+    if (this.activeFaults.has('gen_fail') && !this.plant.apuOn) {
+      // Load-shed non-essential Layer 2/3 nodes to protect Layer 1 flight/fire-control rail
+      for (const ns of this.nodeState.values()) {
+        if (ns.layer >= 2 && ns.sheddable !== false) ns.shed = true;
+      }
+    }
+
+    // Emit human-readable system log for the toggled fault
+    const fDef = this.config.faults.find(f => f.id === changedId);
+    if (changedId.startsWith('power_off:')) {
+      const nid = changedId.split(':')[1];
+      const n = this.nodeState.get(nid);
+      this._pushSystemLog(active ? 'FAULT' : 'CLEAR', `${n?.name || nid} ${active ? 'POWERED OFF' : 'power restored'}.`);
+    } else if (fDef) {
+      this._pushSystemLog(active ? 'FAULT' : 'CLEAR', `${fDef.label}: ${active ? fDef.effect : 'Cleared / nominal.'}`);
+    }
+  }
+
+  _findBusByProtocol(proto) {
+    for (const bs of this.busState.values()) {
+      if (bs.protocol === proto) return bs;
+    }
+    return null;
+  }
+
+  _pushSystemLog(tag, text, isErr = false) {
+    this.log.unshift({
+      seq: ++this.frameSeq,
+      ts: this.simTime,
+      isSystem: true,
+      tag,
+      summary: text,
+      ok: !isErr && tag !== 'FAULT',
+      busId: 'SYS',
+      protocol: 'SYS',
+      src: 'SIM',
+      dst: [],
+    });
+    if (this.log.length > MAX_LOG) this.log.length = MAX_LOG;
+  }
+
+  // ── Power Rail Computation (MIL-STD-704 / MIL-STD-1275) ───────────────────
+  getPowerTelemetry() {
+    const p = this.config.power;
+    const genFail = this.activeFaults.has('gen_fail');
+    const apuOn = !!this.plant.apuOn;
+    const capacity = genFail ? (apuOn ? p.capacity * 0.72 : p.capacity * 0.42) : p.capacity;
+
+    let demand = p.baseLoad;
+    for (const ns of this.nodeState.values()) {
+      if (ns.powered && !ns.shed) demand += (ns.powerDraw || 0);
+    }
+    if (this.plant.radarOn) demand += (p.radarDraw || 0);
+
+    const loadPct = Math.min(130, (demand / Math.max(1, capacity)) * 100);
+    const shedding = genFail && !apuOn;
+    return {
+      standard: p.standard,
+      railLabel: p.railLabel,
+      unit: p.unit,
+      nominalCapacity: p.capacity,
+      availableCapacity: capacity,
+      demand,
+      loadPct,
+      genFail,
+      apuOn,
+      shedding,
+    };
+  }
+
+  // ── Simulation Step ────────────────────────────────────────────────────────
+  tick(realDtSec) {
+    const dt = Math.min(realDtSec, 0.08);
+    // Advance 3D packet animations even when slow-mo is active (paused freezes them)
+    if (!this.paused) {
+      const simDt = dt / this.timeDilation;
+      this._advanceSim(simDt, true);
+      this._advancePackets(dt);
+    }
+  }
+
+  stepOneFrame() {
+    // Advance simulation clock directly to the earliest upcoming scheduled frame
+    let earliest = Infinity;
+    for (const s of this.schedule) {
+      if (s.nextTime < earliest) earliest = s.nextTime;
+    }
+    const delta = Math.max(0.002, earliest - this.simTime + 0.0002);
+    this._advanceSim(delta, true);
+    // Nudge active packets forward slightly so user sees them launch
+    this._advancePackets(0.08);
+  }
+
+  _advancePackets(dt) {
+    const speedFactor = this.timeDilation >= 100 ? 0.55 : this.timeDilation >= 10 ? 0.85 : 1.45;
+    for (let i = this.activePackets.length - 1; i >= 0; i--) {
+      const p = this.activePackets[i];
+      p.progress += dt * speedFactor;
+      if (p.progress >= 1) this.activePackets.splice(i, 1);
+    }
+  }
+
+  _advanceSim(simDt, spawnVisuals) {
+    this.simTime += simDt;
+    this._stepPlant(simDt);
+
+    // Re-evaluate power load shedding if APU toggled during gen_fail
+    if (this.activeFaults.has('gen_fail')) {
+      for (const ns of this.nodeState.values()) {
+        if (ns.layer >= 2 && ns.sheddable !== false) ns.shed = !this.plant.apuOn;
+      }
+    }
+
+    // Handle babbling node fault
+    if (this.activeFaults.has('babbler')) {
+      this._babbleAccum += simDt;
+      if (this._babbleAccum >= 0.06) {
+        this._babbleAccum = 0;
+        const babbler = Array.from(this.nodeState.values()).find(n => n.babbling);
+        if (babbler && !babbler.isolated) {
+          babbler.errCount++;
+          const targetBus = this.busState.get(babbler.primaryBus) || this._findBusByProtocol('1553B') || this.busState.values().next().value;
+          if (targetBus) {
+            targetBus.errCount++;
+            this._recordBabbleFrame(babbler, targetBus, spawnVisuals);
+            if (babbler.errCount >= 5) {
+              babbler.isolated = true;
+              this._pushSystemLog('ISOLATE', `Bus Controller / Switch isolated babbling ${babbler.name} after 5 illegal transmissions — bus traffic preserved.`);
+            }
+          }
+        }
+      }
+    }
+
+    // Run due scheduled messages
+    let fired = 0;
+    for (const s of this.schedule) {
+      while (s.nextTime <= this.simTime && fired < 36) {
+        s.nextTime += s.periodSec;
+        this._transmitMessage(s.msg, spawnVisuals);
+        fired++;
+      }
+      if (s.nextTime < this.simTime - s.periodSec) {
+        s.nextTime = this.simTime + s.periodSec;
+      }
+    }
+
+    // Decay bus utilization estimate smoothly
+    for (const bs of this.busState.values()) {
+      bs.utilPct = Math.min(98, Math.max(0, bs.utilPct * 0.94 + (bs.busyUsWindow / Math.max(1, simDt * 1e6)) * 100 * 0.06));
+      bs.busyUsWindow = 0;
+    }
+  }
+
+  _stepPlant(dt) {
+    const pl = this.plant;
+    const isAir = this.config.pack.domain === 'air';
+    if (!pl.running) {
+      pl.engineRpm = Math.max(0, pl.engineRpm - dt * 450);
+      pl.airspeedKt = Math.max(0, pl.airspeedKt - dt * 25);
+      pl.speedKph = Math.max(0, pl.speedKph - dt * 18);
+      return;
+    }
+
+    if (isAir) {
+      const targetRpm = 88 + (pl.throttle / 100) * 14;
+      pl.engineRpm += (targetRpm - pl.engineRpm) * Math.min(1, dt * 3);
+      pl.torquePct = Math.min(115, Math.max(15, pl.throttle * 0.72 + pl.collective * 0.45));
+      const targetSpd = this.config.pack.cruiseKt * (pl.throttle / 75);
+      pl.airspeedKt += (targetSpd - pl.airspeedKt) * Math.min(1, dt * 1.4);
+      const climbFpm = (pl.collective - 50) * 45 + pl.pitch * 80;
+      pl.altitudeFt = Math.max(50, Math.min(35000, pl.altitudeFt + (climbFpm / 60) * dt));
+      pl.headingDeg = (pl.headingDeg + pl.roll * 0.7 * dt + 360) % 360;
+      pl.fuelPct = Math.max(2, pl.fuelPct - dt * (0.004 + pl.throttle * 0.00008));
+    } else {
+      const targetRpm = 700 + (pl.throttle / 100) * 2100;
+      pl.engineRpm += (targetRpm - pl.engineRpm) * Math.min(1, dt * 3.5);
+      const targetSpd = (this.config.pack.maxKph || 70) * (pl.throttle / 100);
+      pl.speedKph += (targetSpd - pl.speedKph) * Math.min(1, dt * 2.0);
+      pl.torquePct = Math.min(100, Math.max(12, pl.throttle * 0.92));
+      pl.headingDeg = (pl.headingDeg + pl.steer * 0.9 * dt + 360) % 360;
+      pl.fuelPct = Math.max(2, pl.fuelPct - dt * (0.003 + pl.throttle * 0.00006));
+    }
+  }
+
+  _recordBabbleFrame(babbler, bs, spawnVisuals) {
+    const raw = bs.protocol === 'J1939'
+      ? encodeJ1939({ priority: 0, pgn: 0xFFFF, sa: 0xEE, dataBytes: [0xFF, 0xFF, 0xDE, 0xAD, 0x00, 0x00, 0x00, 0x00], corruptBitIdx: 22 })
+      : encode1553({ rt: babbler.rt || 9, tr: 1, sa: 31, dataWords: [0xFFFF, 0xDEAD], busChannel: bs.activeChannel, statusFlags: 0x400, corruptWordIdx: 0, corruptBitIdx: 4 });
+
+    const entry = {
+      seq: ++this.frameSeq,
+      ts: this.simTime,
+      busId: bs.id,
+      protocol: bs.protocol,
+      msgId: 'BABBLE',
+      src: babbler.id,
+      dst: ['ALL'],
+      ok: false,
+      isError: true,
+      isFailover: false,
+      isGateway: false,
+      headerLabel: `BABBLE ${raw.headerLabel}`,
+      summary: `Rogue unscheduled TX from ${babbler.short || babbler.id} (parity/slot violation)`,
+      decoded: raw,
+      signals: {},
+      wireUs: raw.wireUs,
+    };
+    this._recordLog(entry, bs, spawnVisuals);
+  }
+
+  _transmitMessage(msg, spawnVisuals, isGatewayCopy = false) {
+    const bs = this.busState.get(msg.bus);
+    const srcNode = this.nodeState.get(msg.src);
+    if (!bs || !srcNode || !srcNode.powered || srcNode.shed || srcNode.isolated) return;
+
+    // Skip sensor-gated or radar-gated traffic when radar is off
+    if (msg.requiresRadar && !this.plant.radarOn) return;
+
+    // Check bus-level physical faults
+    let busBlocked = false;
+    let isFailover = false;
+    let corruptError = false;
+    let errReason = '';
+
+    if (bs.protocol === '1553B' || bs.protocol === '1760E') {
+      if (!bs.channelAOk && !bs.channelBOk) {
+        busBlocked = true;
+        errReason = 'Dual Bus A+B open';
+      } else if (!bs.channelAOk && bs.channelBOk) {
+        bs.activeChannel = 'B';
+        isFailover = true;
+      } else {
+        bs.activeChannel = 'A';
+      }
+    } else if (bs.protocol === 'J1939') {
+      if (bs.canMode === 'BUS-OFF') {
+        busBlocked = true;
+        errReason = 'CAN Bus-Off (TEC ≥ 256)';
+      } else if (bs.shortCanH) {
+        bs.tec = Math.min(256, bs.tec + 16);
+        bs.rec = Math.min(128, bs.rec + 8);
+        if (bs.tec >= 256) {
+          bs.canMode = 'BUS-OFF';
+          this._pushSystemLog('BUS-OFF', `${bs.name} entered BUS-OFF (TEC=${bs.tec}) due to CAN-H short to GND.`, true);
+        } else if (bs.tec >= 128) {
+          bs.canMode = 'ERROR-PASSIVE';
+        }
+        corruptError = true;
+        errReason = `CAN-H short (TEC=${bs.tec} ${bs.canMode})`;
+      } else if (!bs.termAOk && (this.frameSeq % 3 === 0)) {
+        bs.tec = Math.min(144, bs.tec + 8);
+        corruptError = true;
+        errReason = `Missing 120Ω terminator reflection (CRC error, TEC=${bs.tec})`;
+      } else {
+        // Healthy CAN frame decrements TEC/REC
+        if (bs.tec > 0) bs.tec = Math.max(0, bs.tec - 1);
+        if (bs.rec > 0) bs.rec = Math.max(0, bs.rec - 1);
+        bs.canMode = bs.tec >= 128 ? 'ERROR-PASSIVE' : 'ERROR-ACTIVE';
+      }
+    } else if (bs.protocol === 'GBE') {
+      if (bs.switchFailed) {
+        busBlocked = true;
+        errReason = 'GbE/VICTORY switch offline';
+      }
+    } else if (bs.protocol === 'ARINC818') {
+      if (bs.fiberCut) {
+        busBlocked = true;
+        errReason = 'Optical fiber link dark';
+      }
+    }
+
+    if (busBlocked) {
+      bs.errCount++;
+      srcNode.errCount++;
+      return;
+    }
+
+    // Build payload & signals from live plant state
+    const built = msg.build(this.plant, this);
+    let decoded;
+
+    if (bs.protocol === '1553B') {
+      decoded = encode1553({
+        rt: built.rt ?? srcNode.rt ?? 1,
+        tr: built.tr ?? 1,
+        sa: built.sa ?? 1,
+        dataWords: built.dataWords || [0x0000],
+        busChannel: bs.activeChannel,
+        corruptWordIdx: corruptError ? 1 : -1,
+        corruptBitIdx: corruptError ? 5 : -1,
+      });
+    } else if (bs.protocol === 'ARINC429') {
+      decoded = encodeArinc429({
+        labelOctal: built.labelOctal ?? 0o203,
+        sdi: built.sdi ?? 0,
+        bnrValue: built.bnrValue ?? 0,
+        ssm: built.ssm ?? 3,
+      });
+    } else if (bs.protocol === 'J1939') {
+      decoded = encodeJ1939({
+        priority: built.priority ?? 3,
+        pgn: built.pgn ?? 0xF004,
+        sa: built.sa ?? srcNode.sa ?? 0x00,
+        dataBytes: built.dataBytes || [0, 0, 0, 0, 0, 0, 0, 0],
+        corruptBitIdx: corruptError ? 46 : -1,
+      });
+    } else if (bs.protocol === '1760E') {
+      decoded = encode1760({
+        station: built.station ?? 1,
+        sa: built.sa ?? 12,
+        storeType: built.storeType || 'SMART STORE',
+        headerWord: built.headerWord ?? 0xA101,
+        payloadWords: built.payloadWords || [0x0100, 0x0200],
+        interlocks: {
+          masterArm: !!this.plant.masterArm,
+          wow: this.config.pack.domain === 'air' ? this.plant.altitudeFt < 60 : false,
+          consent: !!this.plant.masterArm,
+        },
+        busChannel: bs.activeChannel,
+      });
+    } else if (bs.protocol === 'GBE') {
+      decoded = encodeVictoryGbE({
+        vlan: built.vlan ?? 20,
+        pcp: built.pcp ?? 5,
+        srcIp: built.srcIp || '10.42.1.10',
+        dstIp: built.dstIp || '239.42.1.255',
+        udpPort: built.udpPort ?? 5001,
+        service: built.service || msg.name,
+        payloadText: built.payloadText || JSON.stringify(built.signals || {}),
+        rateGbps: bs.rateGbps || 1,
+      });
+    } else if (bs.protocol === 'ARINC818') {
+      decoded = encodeArinc818({
+        objectId: built.objectId ?? 0x01,
+        streamName: built.streamName || msg.name,
+        resolution: built.resolution || '1280×1024 @ 60Hz',
+        rateGbps: bs.rateGbps || 3.1875,
+        frameSeq: (this.frameSeq + 1) & 0xFFFF,
+        lineCount: built.lineCount || 1024,
+      });
+    }
+
+    const ok = decoded.ok && !corruptError;
+    bs.txCount++;
+    bs.busyUsWindow += decoded.wireUs;
+    srcNode.txCount++;
+    if (!ok) {
+      bs.errCount++;
+      srcNode.errCount++;
+    }
+
+    const activeDests = msg.dst.filter(id => {
+      const dn = this.nodeState.get(id);
+      return dn && dn.powered && !dn.shed;
+    });
+
+    // Deliver signals ONLY when frame is valid and destination is powered
+    if (ok && built.signals && activeDests.length > 0) {
+      for (const did of activeDests) {
+        const dn = this.nodeState.get(did);
+        dn.rxCount++;
+        for (const [sigId, sigObj] of Object.entries(built.signals)) {
+          const rec = {
+            id: sigId,
+            label: sigObj.label || sigId,
+            value: sigObj.value,
+            formatted: sigObj.formatted ?? String(sigObj.value),
+            unit: sigObj.unit || '',
+            busId: bs.id,
+            protocol: bs.protocol,
+            channel: bs.activeChannel,
+            src: msg.src,
+            ts: this.simTime,
+            staleMs: Math.max(600, (msg.periodMs || 150) * 4.5),
+          };
+          dn.rxSignals.set(sigId, rec);
+          this.receivedSignals.set(sigId, rec);
+        }
+      }
+    }
+
+    const entry = {
+      seq: ++this.frameSeq,
+      ts: this.simTime,
+      busId: bs.id,
+      protocol: bs.protocol,
+      busChannel: bs.activeChannel,
+      msgId: msg.id,
+      msgName: msg.name,
+      src: msg.src,
+      dst: activeDests,
+      ok,
+      isError: !ok,
+      isFailover,
+      isGateway: isGatewayCopy,
+      errReason,
+      headerLabel: decoded.headerLabel,
+      summary: ok ? (built.summary || msg.name) : errReason,
+      decoded,
+      signals: built.signals || {},
+      wireUs: decoded.wireUs,
+    };
+
+    this._recordLog(entry, bs, spawnVisuals);
+
+    // Gateway forwarding: if a Layer 1 frame reaches a powered gateway node, bridge onto Layer 3 GbE
+    if (ok && msg.gatewayForward && !isGatewayCopy) {
+      const gw = msg.gatewayForward;
+      const gwNode = this.nodeState.get(gw.viaNode);
+      const targetBus = this.busState.get(gw.toBus);
+      if (gwNode && gwNode.powered && !gwNode.shed && targetBus && !targetBus.switchFailed) {
+        this._transmitMessage({
+          id: `${msg.id}_gw`,
+          name: `GW→ ${msg.name}`,
+          bus: gw.toBus,
+          protocol: targetBus.protocol,
+          src: gw.viaNode,
+          dst: gw.toDst,
+          periodMs: msg.periodMs,
+          build: () => ({
+            vlan: 30,
+            pcp: 4,
+            service: `GW.${msg.id}`,
+            payloadText: JSON.stringify(Object.fromEntries(
+              Object.entries(built.signals || {}).map(([k, v]) => [k, v.formatted ?? v.value])
+            )),
+            summary: `Bridged from ${bs.name}: ${built.summary || msg.name}`,
+            signals: built.signals,
+          }),
+        }, spawnVisuals, true);
+      }
+    }
+  }
+
+  _recordLog(entry, bs, spawnVisuals) {
+    bs.lastFrame = entry;
+    this.log.unshift(entry);
+    if (this.log.length > MAX_LOG) this.log.length = MAX_LOG;
+
+    const hist = this.busHistory.get(bs.id);
+    if (hist) {
+      hist.push({
+        ts: entry.ts,
+        wireUs: entry.wireUs,
+        ok: entry.ok,
+        isFailover: entry.isFailover,
+        isGateway: entry.isGateway,
+        label: entry.msgName || entry.msgId,
+      });
+      if (hist.length > MAX_BUS_HISTORY) hist.shift();
+    }
+
+    if (spawnVisuals && this.activePackets.length < 42) {
+      const dstList = entry.dst.length ? entry.dst : [entry.src];
+      for (const dstId of dstList.slice(0, 2)) {
+        if (dstId === 'ALL') continue;
+        this.activePackets.push({
+          id: `${entry.seq}-${dstId}`,
+          busId: bs.id,
+          protocol: bs.protocol,
+          src: entry.src,
+          dst: dstId,
+          progress: 0,
+          color: !entry.ok ? '#ef4444' : entry.isFailover ? '#fbbf24' : entry.isGateway ? '#38bdf8' : BUS_META[bs.protocol].color,
+          isError: !entry.ok,
+          isFailover: entry.isFailover,
+          isGateway: entry.isGateway,
+          frame: entry,
+        });
+      }
+    }
+  }
+
+  getSignal(sigId) {
+    const rec = this.receivedSignals.get(sigId);
+    if (!rec) return { status: 'MISSING', ageMs: Infinity, formatted: '---', value: null, unit: '' };
+    const ageMs = Math.max(0, (this.simTime - rec.ts) * 1000);
+    const status = ageMs > rec.staleMs ? 'STALE' : 'OK';
+    return { ...rec, ageMs, status };
+  }
+}
