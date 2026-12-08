@@ -1,6 +1,6 @@
 // Vehicle Bus Explorer — Common Viewing App Controller
-// Unifies all 9 military vehicle packs (and future Typhoon/F-35/Ranger packs)
-// in one shared 3D + protocol simulation shell.
+// Unifies all 12 vehicle packs (9 military + Eurofighter Typhoon + F-35 + Ford Ranger)
+// in one shared 3D + 10-protocol simulation shell.
 
 import { BUS_META, PROV_META } from '../core/bus_protocols.js';
 import { BusSimEngine } from '../core/sim_engine.js';
@@ -41,13 +41,17 @@ window.addEventListener('resize', () => viewport.resize());
 function populateVehicleSelect() {
   const air = packs.filter(p => p.domain === 'air');
   const ground = packs.filter(p => p.domain === 'ground');
+  const civil = packs.filter(p => p.domain === 'civil');
   $('selVehicle').innerHTML = `
     <optgroup label="Air Platforms (${air.length})">
       ${air.map(p => `<option value="${p.id}">${p.name}</option>`).join('')}
     </optgroup>
-    <optgroup label="Ground Platforms (${ground.length})">
+    <optgroup label="Ground Military Platforms (${ground.length})">
       ${ground.map(p => `<option value="${p.id}">${p.name}</option>`).join('')}
     </optgroup>
+    ${civil.length ? `<optgroup label="Civil / Commercial (${civil.length})">
+      ${civil.map(p => `<option value="${p.id}">${p.name}</option>`).join('')}
+    </optgroup>` : ''}
   `;
   $('selVehicle').value = currentPackId;
 }

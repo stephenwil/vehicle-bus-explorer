@@ -1,17 +1,20 @@
-// Pure Node.js test suite for Vehicle Bus Explorer protocol codecs,
-// discrete-event simulation engine, fault confinement, and all 9 Vehicle Packs.
+// Pure Node.js test suite for Vehicle Bus Explorer protocol codecs (all 10),
+// discrete-event simulation engine, fault confinement, and all 12 Vehicle Packs (44 variants).
 
 import assert from 'node:assert/strict';
 import {
   encode1553,
   encodeArinc429,
   encodeJ1939,
+  encodeCan11,
   encode1760,
+  encodeStanag3910,
+  encodeAs5643,
+  encodeFibreChannel,
   encodeVictoryGbE,
   encodeArinc818,
   canBitStuff,
   canBitDestuff,
-  canCrc15,
 } from '../js/core/bus_protocols.js';
 import { BusSimEngine } from '../js/core/sim_engine.js';
 import { listVehiclePacks, getVehiclePack } from '../js/vehicles/index.js';
@@ -23,14 +26,14 @@ function test(name, fn) {
   console.log(`  ✓ ${name}`);
 }
 
-console.log('Running Vehicle Bus Explorer Core Test Suite...\n');
+console.log('Running Vehicle Bus Explorer v2.0.0 Core Test Suite...\n');
 
-// ── 1. Protocol Codecs ───────────────────────────────────────────────────────
+// ── 1. All 10 Protocol Codecs ────────────────────────────────────────────────
 test('MIL-STD-1553B encodes valid odd-parity words & catches single-bit flip', () => {
   const ok = encode1553({ rt: 4, tr: 1, sa: 2, dataWords: [0x1234, 0xABCD], busChannel: 'A' });
   assert.equal(ok.ok, true);
   assert.equal(ok.parityOk, true);
-  assert.equal(ok.words.length, 4); // CMD + STS + 2 DATA
+  assert.equal(ok.words.length, 4);
   assert.equal(ok.wireUs, 88);
 
   const bad = encode1553({ rt: 4, tr: 1, sa: 2, dataWords: [0x1234, 0xABCD], corruptWordIdx: 2, corruptBitIdx: 3 });
@@ -66,6 +69,18 @@ test('SAE J1939 CAN 2.0B computes CRC-15, round-trips ISO 11898 bit stuffing & c
   assert.equal(bad.ok, false);
 });
 
+test('ISO 11898 11-bit CAN (Ford Ranger) computes CRC-15, stuff bits & catches bit flip', () => {
+  const ok = encodeCan11({ id11: 0x120, dataBytes: [0x1C, 0xE8, 0xD6, 0x36, 0x02, 0x10, 0x00, 0x5A], bitrate: 500_000 });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.crcOk, true);
+  assert.equal(ok.idHex, '0x120');
+  assert.ok(ok.stuffCount >= 1);
+
+  const bad = encodeCan11({ id11: 0x120, dataBytes: [0x1C, 0xE8, 0xD6, 0x36, 0x02, 0x10, 0x00, 0x5A], corruptBitIdx: 24 });
+  assert.equal(bad.crcOk, false);
+  assert.equal(bad.ok, false);
+});
+
 test('MIL-STD-1760E computes Word 31 2s-complement checkword & catches corruption', () => {
   const ok = encode1760({ station: 14, sa: 12, storeType: 'AGM-114R', headerWord: 0xA1FF, payloadWords: [8, 1200, 1] });
   assert.equal(ok.ok, true);
@@ -76,7 +91,38 @@ test('MIL-STD-1760E computes Word 31 2s-complement checkword & catches corruptio
   assert.equal(bad.ok, false);
 });
 
-test('GbE / VICTORY & ARINC 818 compute IEEE 802.3 CRC-32 FCS & catch corruption', () => {
+test('STANAG 3910 (Typhoon EFAbus) encodes LS 1553B + 20M Optical CRC-16 CCITT & catches corruption', () => {
+  const ok = encodeStanag3910({ lsRt: 5, lsSa: 26, hsWordCount: 64, hsWords: [0x3910, 0x000C, 0x01C2, 0x073A], busChannel: 'A' });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.fcsOk, true);
+  assert.equal(ok.lsCmd.ok, true);
+
+  const bad = encodeStanag3910({ lsRt: 5, lsSa: 26, hsWordCount: 64, hsWords: [0x3910, 0x000C, 0x01C2, 0x073A], corruptHs: true });
+  assert.equal(bad.fcsOk, false);
+  assert.equal(bad.ok, false);
+});
+
+test('SAE AS5643 (F-35 1394b) computes IEEE 1394 CRC-32 + VPC XOR-32 & catches flips', () => {
+  const ok = encodeAs5643({ channel: 31, msgId: 0x5354, payloadQuads: [0x00000010, 0x03840384], isStof: true });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.vpcOk, true);
+  assert.equal(ok.crcOk, true);
+
+  const badVpc = encodeAs5643({ channel: 31, msgId: 0x5354, payloadQuads: [0x00000010, 0x03840384], corruptVpc: true });
+  assert.equal(badVpc.vpcOk, false);
+  assert.equal(badVpc.ok, false);
+
+  const badCrc = encodeAs5643({ channel: 31, msgId: 0x5354, payloadQuads: [0x00000010, 0x03840384], corruptCrc: true });
+  assert.equal(badCrc.crcOk, false);
+  assert.equal(badCrc.ok, false);
+});
+
+test('2GFC Fibre Channel, GbE / VICTORY & ARINC 818 compute IEEE 802.3 CRC-32 FCS & catch corruption', () => {
+  const fcOk = encodeFibreChannel({ dId: 0x010200, sId: 0x010400, payloadText: '{"tracks":14}' });
+  assert.equal(fcOk.crcOk, true);
+  const fcBad = encodeFibreChannel({ dId: 0x010200, sId: 0x010400, payloadText: '{"tracks":14}', corruptCrc: true });
+  assert.equal(fcBad.crcOk, false);
+
   const gOk = encodeVictoryGbE({ vlan: 20, service: 'SharedPNT', payloadText: '{"hdg":45}' });
   assert.equal(gOk.fcsOk, true);
   const gBad = encodeVictoryGbE({ vlan: 20, service: 'SharedPNT', payloadText: '{"hdg":45}', corruptByteIdx: 3 });
@@ -88,10 +134,10 @@ test('GbE / VICTORY & ARINC 818 compute IEEE 802.3 CRC-32 FCS & catch corruption
   assert.equal(fBad.crcOk, false);
 });
 
-// ── 2. All 9 Vehicle Packs & Every Variant ───────────────────────────────────
-test('All 9 military vehicle packs and all variants load, transmit, and populate signals', () => {
+// ── 2. All 12 Vehicle Packs & All 44 Variants ────────────────────────────────
+test('All 12 vehicle packs and all 44 variants load, transmit, and populate signals', () => {
   const packs = listVehiclePacks();
-  assert.equal(packs.length, 9, `Expected 9 packs, got ${packs.length}`);
+  assert.equal(packs.length, 12, `Expected 12 packs, got ${packs.length}`);
   const sim = new BusSimEngine();
 
   let totalVariants = 0;
@@ -105,11 +151,11 @@ test('All 9 military vehicle packs and all variants load, transmit, and populate
       assert.ok(sim.receivedSignals.size >= 3, `${pack.id}/${v.id} should receive bus-fed signals`);
     }
   }
-  assert.ok(totalVariants >= 30, `Expected >=30 variants across 9 platforms, got ${totalVariants}`);
+  assert.equal(totalVariants, 44, `Expected 44 variants across 12 platforms, got ${totalVariants}`);
 });
 
 // ── 3. Dynamic Variant Hot-Swap Deltas ───────────────────────────────────────
-test('Variant deltas dynamically add 1760E & radar buses (MH-60M DAP & M-SHORAD)', () => {
+test('Variant deltas dynamically add nodes & buses (MH-60M DAP, M-SHORAD, F-35B STOVL, Typhoon T4 ECRS)', () => {
   const sim = new BusSimEngine();
   sim.loadVehicle(getVehiclePack('uh60'), 'uh60m');
   assert.equal(sim.busState.has('b1760_sms'), false);
@@ -121,9 +167,17 @@ test('Variant deltas dynamically add 1760E & radar buses (MH-60M DAP & M-SHORAD)
   sim.loadVehicle(getVehiclePack('stryker'), 'mshorad');
   assert.equal(sim.busState.has('b1760_shorad'), true);
   assert.equal(sim.nodeState.has('rps42'), true);
+
+  sim.loadVehicle(getVehiclePack('f35'), 'f35a');
+  assert.equal(sim.nodeState.has('liftsys'), false);
+  sim.loadVehicle(getVehiclePack('f35'), 'f35b');
+  assert.equal(sim.nodeState.has('liftsys'), true);
+
+  sim.loadVehicle(getVehiclePack('typhoon'), 'tranche4_ecrs');
+  assert.equal(sim.nodeState.has('ecrs'), true);
 });
 
-// ── 4. Failover, Isolation, CAN Bus-Off, Babbler & Power Load Shedding ──────
+// ── 4. Failover, Self-Healing Loop, GWM Gateway, CAN Bus-Off & Power ─────────
 test('UH-60 MIL-STD-1553B Bus A cut fails over to Bus B; dual cut makes torque STALE', () => {
   const sim = new BusSimEngine();
   sim.loadVehicle(getVehiclePack('uh60'), 'uh60m');
@@ -132,15 +186,61 @@ test('UH-60 MIL-STD-1553B Bus A cut fails over to Bus B; dual cut makes torque S
   assert.equal(sim.busState.get('b1553_flt').activeChannel, 'B');
   assert.equal(sim.getSignal('torque').status, 'OK');
 
-  // Now sever redundant Bus B and advance past stale threshold
   sim.toggleFault('cut_1553_b', true);
   for (let i = 0; i < 30; i++) sim.tick(0.05);
   assert.equal(sim.getSignal('torque').status, 'STALE');
-  // ARINC 429 Altitude remains completely isolated and fresh!
   assert.equal(sim.getSignal('alt').status, 'OK');
 });
 
-test('HMMWV SAE J1939 CAN-H short drives TEC → ERROR-PASSIVE → BUS-OFF & recovers', () => {
+test('Typhoon STANAG 3910 Optical Star A→B failover; dual optical cut leaves Quad FCS 1553B intact', () => {
+  const sim = new BusSimEngine();
+  sim.loadVehicle(getVehiclePack('typhoon'), 'tranche3a');
+  sim.toggleFault('cut_efabus_a', true);
+  for (let i = 0; i < 12; i++) sim.tick(0.05);
+  assert.equal(sim.busState.get('efa_atk').activeChannel, 'B');
+  assert.equal(sim.getSignal('flir').status, 'OK');
+
+  sim.toggleFault('cut_efabus_b', true);
+  for (let i = 0; i < 30; i++) sim.tick(0.05);
+  assert.equal(sim.getSignal('flir').status, 'STALE');
+  assert.equal(sim.getSignal('attitude').status, 'OK');
+  assert.equal(sim.getSignal('fuel').status, 'OK');
+});
+
+test('F-35 AS5643 self-healing loop: 1st cut heals on STBY, 2nd cut splits loop while 2GFC runs', () => {
+  const sim = new BusSimEngine();
+  sim.loadVehicle(getVehiclePack('f35'), 'f35a');
+
+  // 1st break -> loop self-heals on standby link, zero stale flight signals
+  sim.toggleFault('as5643_cut1', true);
+  for (let i = 0; i < 16; i++) sim.tick(0.05);
+  assert.equal(sim.busState.get('vsn_a').loopCuts, 1);
+  assert.equal(sim.busState.get('vsn_a').activeChannel, 'STBY');
+  assert.equal(sim.getSignal('attitude').status, 'OK');
+
+  // 2nd break -> loop splits, VSN signals go STALE while 2GFC APG-81 stays OK
+  sim.toggleFault('as5643_cut2', true);
+  for (let i = 0; i < 30; i++) sim.tick(0.05);
+  assert.equal(sim.busState.get('vsn_a').loopCuts, 2);
+  assert.equal(sim.getSignal('attitude').status, 'STALE');
+  assert.equal(sim.getSignal('flir').status, 'OK');
+});
+
+test('Ford Ranger GWM Gateway failure drops IPC Cluster signals to STALE while HS-CAN1 keeps running', () => {
+  const sim = new BusSimEngine();
+  sim.loadVehicle(getVehiclePack('ranger'), 'px3_wildtrak');
+  assert.equal(sim.getSignal('rpm').status, 'OK');
+  assert.equal(sim.getSignal('speed').status, 'OK');
+
+  const hscan1Before = sim.busState.get('hscan1').txCount;
+  sim.toggleFault('gwm_fail', true);
+  for (let i = 0; i < 30; i++) sim.tick(0.05);
+  assert.ok(sim.busState.get('hscan1').txCount > hscan1Before, 'HS-CAN1 PCM/ABS must keep running');
+  assert.equal(sim.getSignal('rpm').status, 'STALE', 'IPC RPM must go STALE without GWM forwarding');
+  assert.equal(sim.getSignal('speed').status, 'STALE', 'IPC Speed must go STALE without GWM forwarding');
+});
+
+test('HMMWV SAE J1939 & Ranger CAN11 CAN-H short drives TEC → BUS-OFF & recovers', () => {
   const sim = new BusSimEngine();
   sim.loadVehicle(getVehiclePack('hmmwv'), 'm1151_crows');
   sim.toggleFault('can_short', true);
@@ -180,7 +280,7 @@ test('M1A2 SEPv3 generator failure sheds Layer 2/3 loads; Silent APU restores th
   sim.tick(0.05);
   assert.equal(sim.getPowerTelemetry().shedding, true);
   assert.equal(sim.nodeState.get('trophy').shed, true);
-  assert.equal(sim.nodeState.get('fcc').shed, false); // Layer 1 protected!
+  assert.equal(sim.nodeState.get('fcc').shed, false);
 
   sim.setControl('apuOn', true);
   sim.tick(0.05);

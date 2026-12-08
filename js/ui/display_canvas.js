@@ -9,6 +9,7 @@ export function renderCrewDisplay(canvas, tableEl, sim) {
   const w = canvas.width;
   const h = canvas.height;
   const isAir = sim.config.pack.domain === 'air';
+  const isCivil = sim.config.pack.domain === 'civil';
 
   // Background MFD bezel
   ctx.fillStyle = '#070d18';
@@ -23,7 +24,14 @@ export function renderCrewDisplay(canvas, tableEl, sim) {
   ctx.fillStyle = '#93c5fd';
   ctx.font = '700 11px ui-monospace, monospace';
   ctx.textAlign = 'left';
-  ctx.fillText(isAir ? 'CAAS / PRIMARY FLIGHT & SYSTEMS MFD' : 'VETRONICS CREW STATION · BUS-FED MFD', 10, 18);
+  ctx.fillText(
+    isAir
+      ? 'CAAS / PRIMARY FLIGHT & SYSTEMS MFD'
+      : isCivil
+        ? 'IPC INSTRUMENT CLUSTER · GWM BUS-FED'
+        : 'VETRONICS CREW STATION · BUS-FED MFD',
+    10, 18
+  );
 
   // Collect bus-fed signals
   const sigSpeed = sim.getSignal('speed');
@@ -51,7 +59,7 @@ export function renderCrewDisplay(canvas, tableEl, sim) {
     ctx.fillText('ALL BUS FEEDS FRESH', w - 10, 18);
   }
 
-  // Left Primary Instrument (Horizon for Air, Turret/Heading Rose for Ground)
+  // Left Primary Instrument (Horizon for Air, Turret/Steering Rose for Ground/Civil)
   const cx = 112;
   const cy = 118;
   const rad = 68;
@@ -94,7 +102,7 @@ export function renderCrewDisplay(canvas, tableEl, sim) {
       ctx.fillText('ATT STALE', cx, cy - 10);
     }
   } else {
-    // Ground Hull + Turret Azimuth Tactical Rose
+    // Ground Hull + Turret / Steering Vector Rose
     ctx.fillStyle = '#0c1626';
     ctx.fillRect(cx - rad, cy - rad, rad * 2, rad * 2);
     ctx.strokeStyle = '#1e3a5f';
@@ -106,7 +114,7 @@ export function renderCrewDisplay(canvas, tableEl, sim) {
     ctx.strokeStyle = '#64748b';
     ctx.lineWidth = 2;
     ctx.strokeRect(cx - 14, cy - 22, 28, 44);
-    // Turret vector fed strictly by turret bus signal
+    // Turret / steering vector fed strictly by bus signal
     const tOk = sigTurret.status === 'OK';
     const azRad = ((tOk ? (sigTurret.value || 0) : 0) - 90) * Math.PI / 180;
     ctx.strokeStyle = tOk ? '#f59e0b' : '#ef4444';
@@ -123,7 +131,7 @@ export function renderCrewDisplay(canvas, tableEl, sim) {
       ctx.fillStyle = '#ef4444';
       ctx.font = '700 12px ui-monospace, monospace';
       ctx.textAlign = 'center';
-      ctx.fillText('FCS STALE', cx, cy + 28);
+      ctx.fillText(isCivil ? 'GWM U0100' : 'FCS STALE', cx, cy + 28);
     }
   }
 
@@ -142,18 +150,27 @@ export function renderCrewDisplay(canvas, tableEl, sim) {
         { title: 'AIRSPEED', sig: sigSpeed },
         { title: 'ALTITUDE', sig: sigAlt },
         { title: 'TORQUE', sig: sigTrq },
-        { title: 'ROTOR / N1', sig: sigRpm },
+        { title: 'ROTOR / N2', sig: sigRpm },
         { title: 'FUEL', sig: sigFuel },
-        { title: 'EO/IR', sig: sigFlir },
+        { title: 'SENSORS', sig: sigFlir },
       ]
-    : [
-        { title: 'SPEED', sig: sigSpeed },
-        { title: 'RPM', sig: sigRpm },
-        { title: 'TURRET', sig: sigTurret },
-        { title: 'FUEL', sig: sigFuel },
-        { title: 'STORES', sig: sigStores.status !== 'MISSING' ? sigStores : sigDatalink },
-        { title: 'FLIR', sig: sigFlir },
-      ];
+    : isCivil
+      ? [
+          { title: 'SPEED', sig: sigSpeed },
+          { title: 'RPM', sig: sigRpm },
+          { title: 'STEERING', sig: sigTurret },
+          { title: 'FUEL', sig: sigFuel },
+          { title: 'BODY / 4×4', sig: sigDatalink },
+          { title: 'ADAS', sig: sigFlir },
+        ]
+      : [
+          { title: 'SPEED', sig: sigSpeed },
+          { title: 'RPM', sig: sigRpm },
+          { title: 'TURRET', sig: sigTurret },
+          { title: 'FUEL', sig: sigFuel },
+          { title: 'STORES', sig: sigStores.status !== 'MISSING' ? sigStores : sigDatalink },
+          { title: 'FLIR', sig: sigFlir },
+        ];
 
   const tx0 = 200;
   const tw = 114;

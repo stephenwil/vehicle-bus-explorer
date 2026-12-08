@@ -1,4 +1,4 @@
-// Headless Chromium + SwiftShader E2E smoke test & visual QA capture
+// Headless Chromium + SwiftShader E2E smoke test & visual QA capture (all 12 platforms)
 import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
@@ -9,7 +9,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { chromium } = require(process.env.PW || '/home/stephenwil/repos/tessera-high-res/node_modules/playwright-core');
 const EXE = process.env.CHROME || '/home/stephenwil/.cache/ms-playwright/chromium_headless_shell-1255/chrome-headless-shell-linux64/chrome-headless-shell';
 
-const port = 18435;
+const port = 18436;
 const srv = spawn('python3', ['-m', 'http.server', String(port), '--bind', '127.0.0.1'], { cwd: ROOT, stdio: 'ignore' });
 await new Promise(r => setTimeout(r, 600));
 
@@ -33,29 +33,41 @@ try {
   // Click through tabs on UH-60
   for (const tab of ['controls', 'log', 'decoder', 'wire', 'inspector', 'faults', 'scenarios']) {
     await page.click(`#tabs button[data-tab="${tab}"]`);
-    await page.waitForTimeout(200);
+    await page.waitForTimeout(180);
   }
   await page.click('#tabs button[data-tab="wire"]');
-  await page.waitForTimeout(400);
+  await page.waitForTimeout(350);
   await page.screenshot({ path: path.join(outDir, 'qa_uh60_wire.png') });
 
   // 2. M1A2 SEPv3 + Trophy APS running full kill-chain scenario
   await page.goto(`http://127.0.0.1:${port}/?vehicle=abrams&variant=m1a2_sepv3_trophy&scenario=abrams_full_killchain`, { waitUntil: 'networkidle' });
-  await page.waitForTimeout(900);
+  await page.waitForTimeout(850);
   await page.screenshot({ path: path.join(outDir, 'qa_abrams.png') });
 
-  // 3. HMMWV J1939 CAN-H Short scenario -> Decoder + Wire Scope
-  await page.goto(`http://127.0.0.1:${port}/?vehicle=hmmwv&variant=m1151_crows&scenario=hm_can_busoff`, { waitUntil: 'networkidle' });
+  // 3. Eurofighter Typhoon Tranche 4 (ECRS AESA) — STANAG 3910 Optical Star failover
+  await page.goto(`http://127.0.0.1:${port}/?vehicle=typhoon&variant=tranche4_ecrs&scenario=typhoon_3910_star`, { waitUntil: 'networkidle' });
+  await page.waitForTimeout(750);
+  await page.click('#btnScenNext'); // Cut Optical Star A -> Wire & Power scope showing 1M LS + 20M Optical failover
   await page.waitForTimeout(700);
-  await page.screenshot({ path: path.join(outDir, 'qa_hmmwv_decoder.png') });
-  await page.click('#btnScenNext'); // Trigger CAN-H short on Wire & Power tab
-  await page.waitForTimeout(1000);
-  await page.screenshot({ path: path.join(outDir, 'qa_hmmwv_can_short.png') });
+  await page.screenshot({ path: path.join(outDir, 'qa_typhoon.png') });
 
-  // 4. Verify all 9 vehicles load without console errors
-  for (const vid of ['uh60', 'c17', 'c130j', 'ch47', 'hmmwv', 'm113', 'stryker', 'bradley', 'abrams']) {
+  // 4. F-35B STOVL Lightning II — AS5643 Self-Healing Loop & VPC Decoder
+  await page.goto(`http://127.0.0.1:${port}/?vehicle=f35&variant=f35b&scenario=f35_loop_heal`, { waitUntil: 'networkidle' });
+  await page.waitForTimeout(750);
+  await page.screenshot({ path: path.join(outDir, 'qa_f35.png') });
+
+  // 5. Ford Ranger Wildtrak PX3 — 11-bit ISO 11898 CAN + GWM Gateway Forwarding
+  await page.goto(`http://127.0.0.1:${port}/?vehicle=ranger&variant=px3_wildtrak&scenario=ranger_gwm_gateway`, { waitUntil: 'networkidle' });
+  await page.waitForTimeout(750);
+  await page.click('#btnScenNext'); // Show 11-bit CAN Decoder with CRC-15 & yellow stuff bits
+  await page.waitForTimeout(600);
+  await page.screenshot({ path: path.join(outDir, 'qa_ranger.png') });
+
+  // 6. Verify all 12 vehicles load without console errors
+  const allVehicles = ['uh60', 'c17', 'c130j', 'ch47', 'typhoon', 'f35', 'hmmwv', 'm113', 'stryker', 'bradley', 'abrams', 'ranger'];
+  for (const vid of allVehicles) {
     await page.selectOption('#selVehicle', vid);
-    await page.waitForTimeout(250);
+    await page.waitForTimeout(220);
   }
 
   console.log('UI SMOKE COMPLETE. Console/Page errors:', errs.length);
@@ -63,7 +75,7 @@ try {
     for (const e of errs) console.error('  ✗', e);
     process.exitCode = 1;
   } else {
-    console.log('  ✓ All 9 vehicles, tabs, scenarios & WebGL renders passed with 0 errors!');
+    console.log(`  ✓ All ${allVehicles.length} vehicles, tabs, scenarios & WebGL renders passed with 0 errors!`);
   }
 } finally {
   await browser.close();

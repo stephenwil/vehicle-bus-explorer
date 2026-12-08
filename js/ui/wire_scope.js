@@ -25,7 +25,21 @@ export function renderWireAndTiming(busListEl, scopeCanvas, powerEl, sim, select
       else if (!bs.channelAOk) { statusText = 'FAILOVER → BUS B'; statusCls = 'warn'; }
       else if (!bs.channelBOk) { statusText = 'BUS A ONLY (B OPEN)'; statusCls = 'warn'; }
       else { statusText = 'BUS A ACTIVE · B STBY'; }
-    } else if (bs.protocol === 'J1939') {
+    } else if (bs.protocol === 'STANAG3910') {
+      if (!bs.channelAOk && !bs.channelBOk) { statusText = 'OPT STAR A+B DARK'; statusCls = 'err'; }
+      else if (!bs.channelAOk) { statusText = 'FAILOVER → OPT STAR B'; statusCls = 'warn'; }
+      else if (!bs.channelBOk) { statusText = 'OPT STAR A ONLY'; statusCls = 'warn'; }
+      else { statusText = 'OPT STAR A ACTIVE · 20M'; }
+    } else if (bs.protocol === 'AS5643') {
+      if (bs.loopCuts >= 2) { statusText = 'LOOP SPLIT (2 CUTS)'; statusCls = 'err'; }
+      else if (bs.loopCuts === 1) { statusText = 'LOOP HEALED (STBY ACTIVE)'; statusCls = 'warn'; }
+      else { statusText = 'LOOP CLOSED · TRIPLEX'; }
+    } else if (bs.protocol === 'FC') {
+      if (!bs.channelAOk && !bs.channelBOk) { statusText = 'SW-A + SW-B OFFLINE'; statusCls = 'err'; }
+      else if (!bs.channelAOk) { statusText = 'FAILOVER → SW-B (2GFC)'; statusCls = 'warn'; }
+      else if (!bs.channelBOk) { statusText = 'SW-A ONLY (2GFC)'; statusCls = 'warn'; }
+      else { statusText = 'SW-A ACTIVE · SW-B STBY'; }
+    } else if (bs.protocol === 'J1939' || bs.protocol === 'CAN11') {
       statusText = `${bs.canMode} · TEC ${bs.tec} / REC ${bs.rec}${!bs.termAOk ? ' · 120Ω!' : ''}`;
       statusCls = bs.canMode === 'BUS-OFF' ? 'err' : (bs.canMode === 'ERROR-PASSIVE' || !bs.termAOk || bs.shortCanH) ? 'warn' : 'ok';
     } else if (bs.protocol === 'GBE') {
@@ -47,7 +61,7 @@ export function renderWireAndTiming(busListEl, scopeCanvas, powerEl, sim, select
         <span class="st ${statusCls}">${statusText}</span>
       </div>
       <div class="bus-slots">${slots || '<span class="muted">idle</span>'}</div>
-      <div class="bus-meta"><span>TX: ${bs.txCount} · ERR: ${bs.errCount}</span><span>${meta.rateLabel}</span></div>
+      <div class="bus-meta"><span>TX: ${bs.txCount} · ERR: ${bs.errCount}</span><span>${bs.bitrate ? (bs.bitrate / 1000) + ' kbps' : meta.rateLabel}</span></div>
     </div>`;
   }).join('');
 
@@ -59,7 +73,7 @@ export function renderWireAndTiming(busListEl, scopeCanvas, powerEl, sim, select
   const activeBus = sim.busState.get(selectedBusId);
   if (activeBus) drawScope(scopeCanvas, activeBus);
 
-  // 3. MIL-STD-704 / MIL-STD-1275 Power Rail SWaP-C Monitor
+  // 3. MIL-STD-704 / MIL-STD-1275 / ISO 16750 Power Rail SWaP-C Monitor
   const pwr = sim.getPowerTelemetry();
   const barPct = Math.min(100, pwr.loadPct);
   const barCol = pwr.shedding ? '#ef4444' : pwr.loadPct > 85 ? '#f59e0b' : '#22c55e';
@@ -99,11 +113,11 @@ function drawScope(canvas, bs) {
   ctx.font = '700 10.5px ui-monospace, monospace';
   ctx.fillText(`SCOPE · ${meta.short} (${bs.id})`, 8, 15);
 
-  const dead = (bs.protocol === '1553B' && !bs.channelAOk && !bs.channelBOk)
-    || (bs.protocol === '1760E' && !bs.channelAOk && !bs.channelBOk)
+  const dead = ((bs.protocol === '1553B' || bs.protocol === '1760E' || bs.protocol === 'STANAG3910' || bs.protocol === 'FC') && !bs.channelAOk && !bs.channelBOk)
+    || (bs.protocol === 'AS5643' && bs.loopCuts >= 2)
     || (bs.protocol === 'GBE' && bs.switchFailed)
     || (bs.protocol === 'ARINC818' && bs.fiberCut)
-    || (bs.protocol === 'J1939' && bs.canMode === 'BUS-OFF');
+    || ((bs.protocol === 'J1939' || bs.protocol === 'CAN11') && bs.canMode === 'BUS-OFF');
 
   if (dead) {
     ctx.strokeStyle = '#ef4444';
@@ -120,6 +134,7 @@ function drawScope(canvas, bs) {
   if (bs.lastFrame?.decoded) {
     const d = bs.lastFrame.decoded;
     if (d.words?.[0]?.bits) bits = d.words[0].bits.split('').map(Number);
+    else if (d.lsCmd?.words?.[0]?.bits) bits = d.lsCmd.words[0].bits.split('').map(Number);
     else if (d.bits) bits = d.bits.slice(0, 18).split('').map(Number);
     else if (d.wireBits) bits = d.wireBits.slice(0, 22);
   }
@@ -134,7 +149,6 @@ function drawScope(canvas, bs) {
     ctx.beginPath();
     const bw = usableW / (bits.length + 3);
     let x = x0;
-    // 3-bit Command Sync (1.5 HI, 1.5 LO)
     ctx.moveTo(x, mid - 34);
     ctx.lineTo(x + bw * 1.5, mid - 34);
     ctx.lineTo(x + bw * 1.5, mid + 34);
@@ -153,6 +167,40 @@ function drawScope(canvas, bs) {
     ctx.fillStyle = '#94a3b8';
     ctx.textAlign = 'right';
     ctx.fillText(`Ch ${bs.activeChannel} · 1.0 Mbps Manchester II`, w - 8, 15);
+  } else if (bs.protocol === 'STANAG3910') {
+    // Dual trace: Left = 1 Mbps 1553B LS Action Word, Right = 20 Mbps 850nm Optical Burst
+    const splitX = x0 + usableW * 0.42;
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    const bw = (splitX - x0 - 8) / 8;
+    let x = x0;
+    for (let i = 0; i < 8; i++) {
+      const b = bits[i % bits.length];
+      const y1 = b ? mid - 26 : mid + 26;
+      const y2 = b ? mid + 26 : mid - 26;
+      if (i === 0) ctx.moveTo(x, y1);
+      else ctx.lineTo(x, y1);
+      ctx.lineTo(x + bw * 0.5, y1);
+      ctx.lineTo(x + bw * 0.5, y2);
+      ctx.lineTo(x + bw, y2);
+      x += bw;
+    }
+    ctx.stroke();
+    // 20 Mbps Optical HS Burst (dense high-frequency optical pulses)
+    ctx.strokeStyle = !bs.channelAOk ? '#fbbf24' : meta.color;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    for (let px = splitX + 10; px <= w - 10; px += 4) {
+      const hi = ((px >> 2) ^ bits[px % bits.length]) & 1;
+      const y = hi ? mid - 32 : mid + 28;
+      if (px === splitX + 10) ctx.moveTo(px, y);
+      else ctx.lineTo(px, y);
+    }
+    ctx.stroke();
+    ctx.fillStyle = !bs.channelAOk ? '#fbbf24' : '#94a3b8';
+    ctx.textAlign = 'right';
+    ctx.fillText(`Star ${bs.activeChannel} · 1M LS → 20M Optical`, w - 8, 15);
   } else if (bs.protocol === 'ARINC429') {
     // ±10V Bipolar Return-to-Zero
     ctx.strokeStyle = meta.color;
@@ -173,7 +221,7 @@ function drawScope(canvas, bs) {
     ctx.fillStyle = '#94a3b8';
     ctx.textAlign = 'right';
     ctx.fillText('+10V / 0V / -10V Bipolar RZ', w - 8, 15);
-  } else if (bs.protocol === 'J1939') {
+  } else if (bs.protocol === 'J1939' || bs.protocol === 'CAN11') {
     // Differential CAN-H (green) and CAN-L (cyan)
     const bw = usableW / bits.length;
     const ring = !bs.termAOk ? 11 : 0;
@@ -205,11 +253,11 @@ function drawScope(canvas, bs) {
     drawLine(false, '#38bdf8');
     ctx.fillStyle = bs.shortCanH ? '#ef4444' : !bs.termAOk ? '#f59e0b' : '#94a3b8';
     ctx.textAlign = 'right';
-    const note = bs.shortCanH ? 'CAN-H SHORTED TO 0V!' : !bs.termAOk ? '60Ω→120Ω RINGING!' : 'CAN-H (3.5V) / CAN-L (1.5V) · 60Ω';
+    const note = bs.shortCanH ? 'CAN-H SHORTED TO 0V!' : !bs.termAOk ? '60Ω→120Ω RINGING!' : `CAN-H (3.5V) / CAN-L (1.5V) · ${bs.bitrate ? (bs.bitrate / 1000) + 'k' : '500k'}`;
     ctx.fillText(note, w - 8, 15);
   } else {
-    // High-speed GbE / ARINC 818 Optical Eye Diagram
-    ctx.strokeStyle = meta.color;
+    // High-speed AS5643 (1394b S400b) / 2GFC / GbE / ARINC 818 Optical Eye Diagram
+    ctx.strokeStyle = (bs.protocol === 'AS5643' && bs.loopCuts === 1) || (bs.protocol === 'FC' && !bs.channelAOk) ? '#fbbf24' : meta.color;
     ctx.lineWidth = 1.4;
     for (let k = 0; k < 4; k++) {
       ctx.beginPath();
@@ -223,6 +271,11 @@ function drawScope(canvas, bs) {
     }
     ctx.fillStyle = '#94a3b8';
     ctx.textAlign = 'right';
-    ctx.fillText(`${bs.rateGbps || 1} Gbps Eye Diagram · LOCK`, w - 8, 15);
+    const eyeLabel = bs.protocol === 'AS5643'
+      ? `S400b 8b/10b Eye · ${bs.loopCuts === 1 ? 'STBY HEALED' : 'LOOP CLOSED'}`
+      : bs.protocol === 'FC'
+        ? `2GFC 2.125 GBd Eye · ${bs.channelAOk ? 'SW-A' : 'SW-B'}`
+        : `${bs.rateGbps || 1} Gbps Eye Diagram · LOCK`;
+    ctx.fillText(eyeLabel, w - 8, 15);
   }
 }

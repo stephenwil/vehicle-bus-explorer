@@ -1,14 +1,19 @@
-// Discrete-Event Multi-Bus Simulation Engine
-// Drives vehicle physics, periodic + event bus schedules, dual-redundant failover,
-// CAN TEC/REC bus-off confinement, gateway forwarding, MIL-STD-704/1275 load shedding,
-// bus-only received signal freshness, and 3D packet animations.
+// Discrete-Event Multi-Bus Simulation Engine (10 Protocols)
+// Drives vehicle physics, periodic + event schedules, dual-redundant failover,
+// AS5643 self-healing loop (1st cut heals, 2nd splits), CAN TEC/REC bus-off confinement,
+// gateway forwarding (Layer 1->3 GbE and automotive GWM HS-CAN1->HS-CAN3),
+// power rail load shedding, bus-only signal freshness, and 3D packet animations.
 
 import {
   BUS_META,
   encode1553,
   encodeArinc429,
   encodeJ1939,
+  encodeCan11,
   encode1760,
+  encodeStanag3910,
+  encodeAs5643,
+  encodeFibreChannel,
   encodeVictoryGbE,
   encodeArinc818,
 } from './bus_protocols.js';
@@ -20,9 +25,9 @@ export const MAX_BUS_HISTORY = 48;
 export class BusSimEngine {
   constructor() {
     this.config = null;
-    this.simTime = 0;         // simulation seconds
+    this.simTime = 0;
     this.paused = false;
-    this.timeDilation = 1;    // 1 = real-time, 10 = ÷10, 100 = ÷100, 1000 = ÷1000
+    this.timeDilation = 1;
     this.frameSeq = 0;
 
     this.plant = {};
@@ -31,10 +36,10 @@ export class BusSimEngine {
     this.schedule = [];
     this.activeFaults = new Set();
 
-    this.log = [];            // newest first
+    this.log = [];
     this.busHistory = new Map();
-    this.receivedSignals = new Map(); // key: signalId -> { value, unit, busId, protocol, src, ts, staleMs, label }
-    this.activePackets = [];  // for 3D packet travel animation
+    this.receivedSignals = new Map();
+    this.activePackets = [];
     this.selectedFrame = null;
     this.listeners = new Set();
     this._babbleAccum = 0;
@@ -60,7 +65,6 @@ export class BusSimEngine {
     this.selectedFrame = null;
     this._babbleAccum = 0;
 
-    // Initialize plant state from pack defaults
     const isAir = pack.domain === 'air';
     this.plant = {
       running: true,
@@ -75,19 +79,20 @@ export class BusSimEngine {
       radarOn: true,
       masterArm: false,
       apsArmed: true,
+      stovlMode: false,
+      fourWd: false,
+      accOn: true,
       fuelPct: 84,
-      airspeedKt: isAir ? 135 : 0,
-      speedKph: isAir ? 0 : 48,
+      airspeedKt: isAir ? (pack.cruiseKt || 150) * 0.85 : 0,
+      speedKph: isAir ? 0 : 62,
       altitudeFt: isAir ? 1850 : 0,
       headingDeg: 45,
-      engineRpm: isAir ? 100 : 1850,
+      engineRpm: isAir ? 96 : 1850,
       torquePct: isAir ? 72 : 54,
       storesRemaining: pack.defaultStores ?? 4,
-      lastFireTime: -99,
       ...(pack.initialPlant || {}),
     };
 
-    // Initialize bus states
     this.busState.clear();
     this.busHistory.clear();
     for (const b of this.config.buses) {
@@ -97,12 +102,13 @@ export class BusSimEngine {
         activeChannel: 'A',
         channelAOk: true,
         channelBOk: b.redundant !== false,
+        loopCuts: 0, // AS5643 self-healing loop: 0=closed, 1=healed(standby active), 2=split
         shortCanH: false,
         termAOk: true,
         termBOk: true,
         tec: 0,
         rec: 0,
-        canMode: 'ERROR-ACTIVE', // ERROR-ACTIVE | ERROR-PASSIVE | BUS-OFF
+        canMode: 'ERROR-ACTIVE',
         switchFailed: false,
         fiberCut: false,
         txCount: 0,
@@ -114,7 +120,6 @@ export class BusSimEngine {
       this.busHistory.set(b.id, []);
     }
 
-    // Initialize node states
     this.nodeState.clear();
     for (const n of this.config.nodes) {
       this.nodeState.set(n.id, {
@@ -130,14 +135,12 @@ export class BusSimEngine {
       });
     }
 
-    // Initialize periodic schedule with staggered phase offsets
     this.schedule = this.config.messages.map((m, i) => ({
       msg: m,
       periodSec: (m.periodMs || 100) / 1000,
       nextTime: (i * 0.017) % ((m.periodMs || 100) / 1000),
     }));
 
-    // Seed initial burst so displays start populated cleanly on frame 1
     for (let k = 0; k < 28; k++) {
       this._advanceSim(0.025, false);
     }
@@ -150,19 +153,11 @@ export class BusSimEngine {
     this.emit('control', { key, value });
   }
 
-  // Trigger an on-demand event message (e.g. stores release, fire mission, APS cue)
   triggerEventMessage(msgId) {
     const entry = this.schedule.find(s => s.msg.id === msgId);
-    if (entry) {
-      this._transmitMessage(entry.msg, true);
-      return true;
-    }
-    // Or trigger first 1760E / weapons / GBE command message
+    if (entry) { this._transmitMessage(entry.msg, true); return true; }
     const fallback = this.config.messages.find(m => m.protocol === '1760E' || m.isEvent);
-    if (fallback) {
-      this._transmitMessage(fallback, true);
-      return true;
-    }
+    if (fallback) { this._transmitMessage(fallback, true); return true; }
     return false;
   }
 
@@ -183,6 +178,7 @@ export class BusSimEngine {
       bs.channelAOk = true;
       bs.channelBOk = bs.redundant !== false;
       bs.activeChannel = 'A';
+      bs.loopCuts = 0;
       bs.shortCanH = false;
       bs.termAOk = true;
       bs.termBOk = true;
@@ -198,15 +194,15 @@ export class BusSimEngine {
       ns.babbling = false;
       ns.shed = false;
     }
-    this._pushSystemLog('REPAIR', 'All faults cleared; redundant buses, CAN error counters & load-shed rails restored.');
+    this._pushSystemLog('REPAIR', 'All faults cleared; redundant buses, self-healing loops, CAN counters & power rails restored.');
     this.emit('fault', { faultId: 'REPAIR_ALL', active: false });
   }
 
   _recomputeFaultEffects(changedId, active) {
-    // Reset derived flags and re-apply all active faults cleanly
     for (const bs of this.busState.values()) {
       bs.channelAOk = true;
       bs.channelBOk = bs.redundant !== false;
+      bs.loopCuts = 0;
       bs.shortCanH = false;
       bs.termAOk = true;
       bs.switchFailed = false;
@@ -218,13 +214,15 @@ export class BusSimEngine {
     for (const ns of this.nodeState.values()) {
       ns.babbling = false;
       ns.shed = false;
-      // Preserve explicit node power-off only if still in activeFaults
       ns.powered = !this.activeFaults.has(`power_off:${ns.id}`);
       if (!this.activeFaults.has('babbler')) ns.isolated = false;
     }
 
     const bus1553 = this._findBusByProtocol('1553B');
-    const busCan = this._findBusByProtocol('J1939');
+    const bus3910 = this._findBusByProtocol('STANAG3910');
+    const busAs = this._findBusByProtocol('AS5643');
+    const busFc = this._findBusByProtocol('FC');
+    const busCan = this._findBusByProtocol('J1939') || this._findBusByProtocol('CAN11');
     const busGbe = this._findBusByProtocol('GBE');
     const bus818 = this._findBusByProtocol('ARINC818');
     const bus1760 = this._findBusByProtocol('1760E');
@@ -233,43 +231,54 @@ export class BusSimEngine {
       bus1553.channelAOk = false;
       if (bus1553.channelBOk) bus1553.activeChannel = 'B';
     }
-    if (this.activeFaults.has('cut_1553_b') && bus1553) {
-      bus1553.channelBOk = false;
-    }
+    if (this.activeFaults.has('cut_1553_b') && bus1553) bus1553.channelBOk = false;
     if (bus1553 && bus1553.channelAOk) bus1553.activeChannel = 'A';
 
-    if (this.activeFaults.has('can_short') && busCan) {
-      busCan.shortCanH = true;
+    if (this.activeFaults.has('cut_efabus_a') && bus3910) {
+      bus3910.channelAOk = false;
+      if (bus3910.channelBOk) bus3910.activeChannel = 'B';
     }
-    if (this.activeFaults.has('can_term') && busCan) {
-      busCan.termAOk = false;
+    if (this.activeFaults.has('cut_efabus_b') && bus3910) bus3910.channelBOk = false;
+    if (bus3910 && bus3910.channelAOk) bus3910.activeChannel = 'A';
+
+    if (busAs) {
+      if (this.activeFaults.has('as5643_cut1')) busAs.loopCuts++;
+      if (this.activeFaults.has('as5643_cut2')) busAs.loopCuts++;
+      busAs.activeChannel = busAs.loopCuts === 1 ? 'STBY' : 'A';
     }
-    if (this.activeFaults.has('gbe_switch') && busGbe) {
-      busGbe.switchFailed = true;
+
+    if (busFc) {
+      if (this.activeFaults.has('fc_sw_a')) {
+        busFc.channelAOk = false;
+        if (busFc.channelBOk) busFc.activeChannel = 'SW-B';
+      }
+      if (this.activeFaults.has('fc_sw_b')) busFc.channelBOk = false;
+      if (busFc.channelAOk) busFc.activeChannel = 'SW-A';
     }
-    if (this.activeFaults.has('fiber_cut') && bus818) {
-      bus818.fiberCut = true;
-    }
+
+    if (this.activeFaults.has('can_short') && busCan) busCan.shortCanH = true;
+    if (this.activeFaults.has('can_term') && busCan) busCan.termAOk = false;
+    if (this.activeFaults.has('gbe_switch') && busGbe) busGbe.switchFailed = true;
+    if (this.activeFaults.has('fiber_cut') && bus818) bus818.fiberCut = true;
     if (this.activeFaults.has('stores_cut') && bus1760) {
       bus1760.channelAOk = false;
       bus1760.channelBOk = false;
     }
+    if (this.activeFaults.has('gwm_fail')) {
+      const gwm = this.nodeState.get('gwm');
+      if (gwm) gwm.powered = false;
+    }
     if (this.activeFaults.has('babbler')) {
       const target = this.config.nodes.find(n => n.layer === 1 && !n.isController) || this.config.nodes[1];
-      if (target) {
-        const ns = this.nodeState.get(target.id);
-        ns.babbling = true;
-      }
+      if (target) this.nodeState.get(target.id).babbling = true;
     }
     if (this.activeFaults.has('gen_fail') && !this.plant.apuOn) {
-      // Load-shed non-essential Layer 2/3 nodes to protect Layer 1 flight/fire-control rail
       for (const ns of this.nodeState.values()) {
         if (ns.layer >= 2 && ns.sheddable !== false) ns.shed = true;
       }
     }
 
-    // Emit human-readable system log for the toggled fault
-    const fDef = this.config.faults.find(f => f.id === changedId);
+    const fDef = (this.config.faults || []).find(f => f.id === changedId);
     if (changedId.startsWith('power_off:')) {
       const nid = changedId.split(':')[1];
       const n = this.nodeState.get(nid);
@@ -288,21 +297,12 @@ export class BusSimEngine {
 
   _pushSystemLog(tag, text, isErr = false) {
     this.log.unshift({
-      seq: ++this.frameSeq,
-      ts: this.simTime,
-      isSystem: true,
-      tag,
-      summary: text,
-      ok: !isErr && tag !== 'FAULT',
-      busId: 'SYS',
-      protocol: 'SYS',
-      src: 'SIM',
-      dst: [],
+      seq: ++this.frameSeq, ts: this.simTime, isSystem: true, tag, summary: text,
+      ok: !isErr && tag !== 'FAULT', busId: 'SYS', protocol: 'SYS', src: 'SIM', dst: [],
     });
     if (this.log.length > MAX_LOG) this.log.length = MAX_LOG;
   }
 
-  // ── Power Rail Computation (MIL-STD-704 / MIL-STD-1275) ───────────────────
   getPowerTelemetry() {
     const p = this.config.power;
     const genFail = this.activeFaults.has('gen_fail');
@@ -318,23 +318,14 @@ export class BusSimEngine {
     const loadPct = Math.min(130, (demand / Math.max(1, capacity)) * 100);
     const shedding = genFail && !apuOn;
     return {
-      standard: p.standard,
-      railLabel: p.railLabel,
-      unit: p.unit,
-      nominalCapacity: p.capacity,
-      availableCapacity: capacity,
-      demand,
-      loadPct,
-      genFail,
-      apuOn,
-      shedding,
+      standard: p.standard, railLabel: p.railLabel, unit: p.unit,
+      nominalCapacity: p.capacity, availableCapacity: capacity, demand, loadPct,
+      genFail, apuOn, shedding,
     };
   }
 
-  // ── Simulation Step ────────────────────────────────────────────────────────
   tick(realDtSec) {
     const dt = Math.min(realDtSec, 0.08);
-    // Advance 3D packet animations even when slow-mo is active (paused freezes them)
     if (!this.paused) {
       const simDt = dt / this.timeDilation;
       this._advanceSim(simDt, true);
@@ -343,14 +334,12 @@ export class BusSimEngine {
   }
 
   stepOneFrame() {
-    // Advance simulation clock directly to the earliest upcoming scheduled frame
     let earliest = Infinity;
     for (const s of this.schedule) {
       if (s.nextTime < earliest) earliest = s.nextTime;
     }
     const delta = Math.max(0.002, earliest - this.simTime + 0.0002);
     this._advanceSim(delta, true);
-    // Nudge active packets forward slightly so user sees them launch
     this._advancePackets(0.08);
   }
 
@@ -367,14 +356,12 @@ export class BusSimEngine {
     this.simTime += simDt;
     this._stepPlant(simDt);
 
-    // Re-evaluate power load shedding if APU toggled during gen_fail
     if (this.activeFaults.has('gen_fail')) {
       for (const ns of this.nodeState.values()) {
         if (ns.layer >= 2 && ns.sheddable !== false) ns.shed = !this.plant.apuOn;
       }
     }
 
-    // Handle babbling node fault
     if (this.activeFaults.has('babbler')) {
       this._babbleAccum += simDt;
       if (this._babbleAccum >= 0.06) {
@@ -382,20 +369,19 @@ export class BusSimEngine {
         const babbler = Array.from(this.nodeState.values()).find(n => n.babbling);
         if (babbler && !babbler.isolated) {
           babbler.errCount++;
-          const targetBus = this.busState.get(babbler.primaryBus) || this._findBusByProtocol('1553B') || this.busState.values().next().value;
+          const targetBus = this.busState.get(babbler.primaryBus) || this.busState.values().next().value;
           if (targetBus) {
             targetBus.errCount++;
             this._recordBabbleFrame(babbler, targetBus, spawnVisuals);
             if (babbler.errCount >= 5) {
               babbler.isolated = true;
-              this._pushSystemLog('ISOLATE', `Bus Controller / Switch isolated babbling ${babbler.name} after 5 illegal transmissions — bus traffic preserved.`);
+              this._pushSystemLog('ISOLATE', `Controller / PHY Port-Disable isolated babbling ${babbler.name} after 5 violations — bus preserved.`);
             }
           }
         }
       }
     }
 
-    // Run due scheduled messages
     let fired = 0;
     for (const s of this.schedule) {
       while (s.nextTime <= this.simTime && fired < 36) {
@@ -403,12 +389,9 @@ export class BusSimEngine {
         this._transmitMessage(s.msg, spawnVisuals);
         fired++;
       }
-      if (s.nextTime < this.simTime - s.periodSec) {
-        s.nextTime = this.simTime + s.periodSec;
-      }
+      if (s.nextTime < this.simTime - s.periodSec) s.nextTime = this.simTime + s.periodSec;
     }
 
-    // Decay bus utilization estimate smoothly
     for (const bs of this.busState.values()) {
       bs.utilPct = Math.min(98, Math.max(0, bs.utilPct * 0.94 + (bs.busyUsWindow / Math.max(1, simDt * 1e6)) * 100 * 0.06));
       bs.busyUsWindow = 0;
@@ -429,14 +412,14 @@ export class BusSimEngine {
       const targetRpm = 88 + (pl.throttle / 100) * 14;
       pl.engineRpm += (targetRpm - pl.engineRpm) * Math.min(1, dt * 3);
       pl.torquePct = Math.min(115, Math.max(15, pl.throttle * 0.72 + pl.collective * 0.45));
-      const targetSpd = this.config.pack.cruiseKt * (pl.throttle / 75);
+      const targetSpd = pl.stovlMode ? 25 : this.config.pack.cruiseKt * (pl.throttle / 75);
       pl.airspeedKt += (targetSpd - pl.airspeedKt) * Math.min(1, dt * 1.4);
       const climbFpm = (pl.collective - 50) * 45 + pl.pitch * 80;
-      pl.altitudeFt = Math.max(50, Math.min(35000, pl.altitudeFt + (climbFpm / 60) * dt));
+      pl.altitudeFt = Math.max(50, Math.min(50000, pl.altitudeFt + (climbFpm / 60) * dt));
       pl.headingDeg = (pl.headingDeg + pl.roll * 0.7 * dt + 360) % 360;
       pl.fuelPct = Math.max(2, pl.fuelPct - dt * (0.004 + pl.throttle * 0.00008));
     } else {
-      const targetRpm = 700 + (pl.throttle / 100) * 2100;
+      const targetRpm = 700 + (pl.throttle / 100) * 2400;
       pl.engineRpm += (targetRpm - pl.engineRpm) * Math.min(1, dt * 3.5);
       const targetSpd = (this.config.pack.maxKph || 70) * (pl.throttle / 100);
       pl.speedKph += (targetSpd - pl.speedKph) * Math.min(1, dt * 2.0);
@@ -447,27 +430,23 @@ export class BusSimEngine {
   }
 
   _recordBabbleFrame(babbler, bs, spawnVisuals) {
-    const raw = bs.protocol === 'J1939'
-      ? encodeJ1939({ priority: 0, pgn: 0xFFFF, sa: 0xEE, dataBytes: [0xFF, 0xFF, 0xDE, 0xAD, 0x00, 0x00, 0x00, 0x00], corruptBitIdx: 22 })
-      : encode1553({ rt: babbler.rt || 9, tr: 1, sa: 31, dataWords: [0xFFFF, 0xDEAD], busChannel: bs.activeChannel, statusFlags: 0x400, corruptWordIdx: 0, corruptBitIdx: 4 });
+    let raw;
+    if (bs.protocol === 'J1939') {
+      raw = encodeJ1939({ priority: 0, pgn: 0xFFFF, sa: 0xEE, dataBytes: [0xFF, 0xFF, 0xDE, 0xAD, 0, 0, 0, 0], corruptBitIdx: 22 });
+    } else if (bs.protocol === 'CAN11') {
+      raw = encodeCan11({ id11: 0x001, dataBytes: [0xFF, 0xDE, 0xAD, 0x00, 0, 0, 0, 0], corruptBitIdx: 20 });
+    } else if (bs.protocol === 'AS5643') {
+      raw = encodeAs5643({ channel: 19, msgId: 0xBAD0, payloadQuads: [0xDEADBABE], corruptVpc: true });
+    } else {
+      raw = encode1553({ rt: babbler.rt || 9, tr: 1, sa: 31, dataWords: [0xFFFF, 0xDEAD], busChannel: bs.activeChannel, statusFlags: 0x400, corruptWordIdx: 0, corruptBitIdx: 4 });
+    }
 
     const entry = {
-      seq: ++this.frameSeq,
-      ts: this.simTime,
-      busId: bs.id,
-      protocol: bs.protocol,
-      msgId: 'BABBLE',
-      src: babbler.id,
-      dst: ['ALL'],
-      ok: false,
-      isError: true,
-      isFailover: false,
-      isGateway: false,
+      seq: ++this.frameSeq, ts: this.simTime, busId: bs.id, protocol: bs.protocol, msgId: 'BABBLE',
+      src: babbler.id, dst: ['ALL'], ok: false, isError: true, isFailover: false, isGateway: false,
       headerLabel: `BABBLE ${raw.headerLabel}`,
-      summary: `Rogue unscheduled TX from ${babbler.short || babbler.id} (parity/slot violation)`,
-      decoded: raw,
-      signals: {},
-      wireUs: raw.wireUs,
+      summary: `Rogue unscheduled TX from ${babbler.short || babbler.id} (slot/integrity violation)`,
+      decoded: raw, signals: {}, wireUs: raw.wireUs,
     };
     this._recordLog(entry, bs, spawnVisuals);
   }
@@ -476,30 +455,40 @@ export class BusSimEngine {
     const bs = this.busState.get(msg.bus);
     const srcNode = this.nodeState.get(msg.src);
     if (!bs || !srcNode || !srcNode.powered || srcNode.shed || srcNode.isolated) return;
-
-    // Skip sensor-gated or radar-gated traffic when radar is off
     if (msg.requiresRadar && !this.plant.radarOn) return;
 
-    // Check bus-level physical faults
     let busBlocked = false;
     let isFailover = false;
     let corruptError = false;
     let errReason = '';
 
-    if (bs.protocol === '1553B' || bs.protocol === '1760E') {
+    if (bs.protocol === '1553B' || bs.protocol === '1760E' || bs.protocol === 'STANAG3910') {
       if (!bs.channelAOk && !bs.channelBOk) {
-        busBlocked = true;
-        errReason = 'Dual Bus A+B open';
+        busBlocked = true; errReason = 'Dual Channel A+B open';
       } else if (!bs.channelAOk && bs.channelBOk) {
-        bs.activeChannel = 'B';
-        isFailover = true;
+        bs.activeChannel = 'B'; isFailover = true;
       } else {
         bs.activeChannel = 'A';
       }
-    } else if (bs.protocol === 'J1939') {
+    } else if (bs.protocol === 'AS5643') {
+      if (bs.loopCuts >= 2) {
+        busBlocked = true; errReason = 'AS5643 loop split (2 cable cuts)';
+      } else if (bs.loopCuts === 1) {
+        bs.activeChannel = 'STBY'; isFailover = true;
+      } else {
+        bs.activeChannel = 'A';
+      }
+    } else if (bs.protocol === 'FC') {
+      if (!bs.channelAOk && !bs.channelBOk) {
+        busBlocked = true; errReason = 'Both ICP FC Switches offline';
+      } else if (!bs.channelAOk && bs.channelBOk) {
+        bs.activeChannel = 'SW-B'; isFailover = true;
+      } else {
+        bs.activeChannel = 'SW-A';
+      }
+    } else if (bs.protocol === 'J1939' || bs.protocol === 'CAN11') {
       if (bs.canMode === 'BUS-OFF') {
-        busBlocked = true;
-        errReason = 'CAN Bus-Off (TEC ≥ 256)';
+        busBlocked = true; errReason = 'CAN Bus-Off (TEC ≥ 256)';
       } else if (bs.shortCanH) {
         bs.tec = Math.min(256, bs.tec + 16);
         bs.rec = Math.min(128, bs.rec + 8);
@@ -516,65 +505,48 @@ export class BusSimEngine {
         corruptError = true;
         errReason = `Missing 120Ω terminator reflection (CRC error, TEC=${bs.tec})`;
       } else {
-        // Healthy CAN frame decrements TEC/REC
         if (bs.tec > 0) bs.tec = Math.max(0, bs.tec - 1);
         if (bs.rec > 0) bs.rec = Math.max(0, bs.rec - 1);
         bs.canMode = bs.tec >= 128 ? 'ERROR-PASSIVE' : 'ERROR-ACTIVE';
       }
     } else if (bs.protocol === 'GBE') {
-      if (bs.switchFailed) {
-        busBlocked = true;
-        errReason = 'GbE/VICTORY switch offline';
-      }
+      if (bs.switchFailed) { busBlocked = true; errReason = 'GbE/VICTORY switch offline'; }
     } else if (bs.protocol === 'ARINC818') {
-      if (bs.fiberCut) {
-        busBlocked = true;
-        errReason = 'Optical fiber link dark';
-      }
+      if (bs.fiberCut) { busBlocked = true; errReason = 'Optical fiber link dark'; }
     }
 
     if (busBlocked) {
-      bs.errCount++;
-      srcNode.errCount++;
-      return;
+      bs.errCount++; srcNode.errCount++; return;
     }
 
-    // Build payload & signals from live plant state
     const built = msg.build(this.plant, this);
     let decoded;
 
     if (bs.protocol === '1553B') {
       decoded = encode1553({
-        rt: built.rt ?? srcNode.rt ?? 1,
-        tr: built.tr ?? 1,
-        sa: built.sa ?? 1,
-        dataWords: built.dataWords || [0x0000],
-        busChannel: bs.activeChannel,
-        corruptWordIdx: corruptError ? 1 : -1,
-        corruptBitIdx: corruptError ? 5 : -1,
+        rt: built.rt ?? srcNode.rt ?? 1, tr: built.tr ?? 1, sa: built.sa ?? 1,
+        dataWords: built.dataWords || [0], busChannel: bs.activeChannel,
+        corruptWordIdx: corruptError ? 1 : -1, corruptBitIdx: corruptError ? 5 : -1,
       });
     } else if (bs.protocol === 'ARINC429') {
       decoded = encodeArinc429({
-        labelOctal: built.labelOctal ?? 0o203,
-        sdi: built.sdi ?? 0,
-        bnrValue: built.bnrValue ?? 0,
-        ssm: built.ssm ?? 3,
+        labelOctal: built.labelOctal ?? 0o203, sdi: built.sdi ?? 0, bnrValue: built.bnrValue ?? 0, ssm: built.ssm ?? 3,
       });
     } else if (bs.protocol === 'J1939') {
       decoded = encodeJ1939({
-        priority: built.priority ?? 3,
-        pgn: built.pgn ?? 0xF004,
-        sa: built.sa ?? srcNode.sa ?? 0x00,
-        dataBytes: built.dataBytes || [0, 0, 0, 0, 0, 0, 0, 0],
+        priority: built.priority ?? 3, pgn: built.pgn ?? 0xF004, sa: built.sa ?? srcNode.sa ?? 0,
+        dataBytes: built.dataBytes || [0, 0, 0, 0, 0, 0, 0, 0], bitrate: bs.bitrate || 500_000,
         corruptBitIdx: corruptError ? 46 : -1,
+      });
+    } else if (bs.protocol === 'CAN11') {
+      decoded = encodeCan11({
+        id11: built.id11 ?? 0x201, dataBytes: built.dataBytes || [0, 0, 0, 0, 0, 0, 0, 0],
+        bitrate: bs.bitrate || 500_000, corruptBitIdx: corruptError ? 34 : -1,
       });
     } else if (bs.protocol === '1760E') {
       decoded = encode1760({
-        station: built.station ?? 1,
-        sa: built.sa ?? 12,
-        storeType: built.storeType || 'SMART STORE',
-        headerWord: built.headerWord ?? 0xA101,
-        payloadWords: built.payloadWords || [0x0100, 0x0200],
+        station: built.station ?? 1, sa: built.sa ?? 12, storeType: built.storeType || 'SMART STORE',
+        headerWord: built.headerWord ?? 0xA101, payloadWords: built.payloadWords || [0x0100, 0x0200],
         interlocks: {
           masterArm: !!this.plant.masterArm,
           wow: this.config.pack.domain === 'air' ? this.plant.altitudeFt < 60 : false,
@@ -582,25 +554,40 @@ export class BusSimEngine {
         },
         busChannel: bs.activeChannel,
       });
+    } else if (bs.protocol === 'STANAG3910') {
+      decoded = encodeStanag3910({
+        lsRt: built.lsRt ?? srcNode.rt ?? 5, lsSa: built.lsSa ?? 26,
+        hsWordCount: built.hsWordCount ?? 64, hsFc: built.hsFc ?? 0x04,
+        hsDa: built.hsDa ?? 0x01, hsSa: built.hsSa ?? 0x05,
+        hsWords: built.hsWords || [0x3910, 0x0040, 0x1234, 0x5678],
+        busChannel: bs.activeChannel,
+      });
+    } else if (bs.protocol === 'AS5643') {
+      decoded = encodeAs5643({
+        channel: built.channel ?? 4, msgId: built.msgId ?? 0x0101, health: built.health ?? 0x00000001,
+        payloadQuads: built.payloadQuads || [0x00000001, 0x00000002],
+        branch: bs.activeChannel === 'STBY' ? 'A·HEAL' : 'A', isStof: !!built.isStof,
+      });
+    } else if (bs.protocol === 'FC') {
+      decoded = encodeFibreChannel({
+        dId: built.dId ?? 0x010200, sId: built.sId ?? 0x010100, oxId: (this.frameSeq + 1) & 0xFFFF,
+        streamName: built.streamName || msg.name,
+        payloadText: built.payloadText || JSON.stringify(built.signals || {}),
+        fabric: bs.activeChannel || 'SW-A',
+      });
     } else if (bs.protocol === 'GBE') {
       decoded = encodeVictoryGbE({
-        vlan: built.vlan ?? 20,
-        pcp: built.pcp ?? 5,
-        srcIp: built.srcIp || '10.42.1.10',
-        dstIp: built.dstIp || '239.42.1.255',
-        udpPort: built.udpPort ?? 5001,
+        vlan: built.vlan ?? 20, pcp: built.pcp ?? 5, srcIp: built.srcIp || '10.42.1.10',
+        dstIp: built.dstIp || '239.42.1.255', udpPort: built.udpPort ?? 5001,
         service: built.service || msg.name,
         payloadText: built.payloadText || JSON.stringify(built.signals || {}),
         rateGbps: bs.rateGbps || 1,
       });
     } else if (bs.protocol === 'ARINC818') {
       decoded = encodeArinc818({
-        objectId: built.objectId ?? 0x01,
-        streamName: built.streamName || msg.name,
-        resolution: built.resolution || '1280×1024 @ 60Hz',
-        rateGbps: bs.rateGbps || 3.1875,
-        frameSeq: (this.frameSeq + 1) & 0xFFFF,
-        lineCount: built.lineCount || 1024,
+        objectId: built.objectId ?? 0x01, streamName: built.streamName || msg.name,
+        resolution: built.resolution || '1280×1024 @ 60Hz', rateGbps: bs.rateGbps || 3.1875,
+        frameSeq: (this.frameSeq + 1) & 0xFFFF, lineCount: built.lineCount || 1024,
       });
     }
 
@@ -608,33 +595,25 @@ export class BusSimEngine {
     bs.txCount++;
     bs.busyUsWindow += decoded.wireUs;
     srcNode.txCount++;
-    if (!ok) {
-      bs.errCount++;
-      srcNode.errCount++;
-    }
+    if (!ok) { bs.errCount++; srcNode.errCount++; }
 
     const activeDests = msg.dst.filter(id => {
       const dn = this.nodeState.get(id);
       return dn && dn.powered && !dn.shed;
     });
 
-    // Deliver signals ONLY when frame is valid and destination is powered
-    if (ok && built.signals && activeDests.length > 0) {
+    // Optional signal delivery restriction: e.g. on Ford Ranger, cluster displays ONLY read HS-CAN3 forwarded copies!
+    const deliverSignals = !msg.gatewayOnlySignals;
+    if (ok && deliverSignals && built.signals && activeDests.length > 0) {
       for (const did of activeDests) {
         const dn = this.nodeState.get(did);
         dn.rxCount++;
         for (const [sigId, sigObj] of Object.entries(built.signals)) {
           const rec = {
-            id: sigId,
-            label: sigObj.label || sigId,
-            value: sigObj.value,
-            formatted: sigObj.formatted ?? String(sigObj.value),
-            unit: sigObj.unit || '',
-            busId: bs.id,
-            protocol: bs.protocol,
-            channel: bs.activeChannel,
-            src: msg.src,
-            ts: this.simTime,
+            id: sigId, label: sigObj.label || sigId, value: sigObj.value,
+            formatted: sigObj.formatted ?? String(sigObj.value), unit: sigObj.unit || '',
+            busId: bs.id, protocol: bs.protocol, channel: bs.activeChannel,
+            src: msg.src, ts: this.simTime,
             staleMs: Math.max(600, (msg.periodMs || 150) * 4.5),
           };
           dn.rxSignals.set(sigId, rec);
@@ -644,30 +623,16 @@ export class BusSimEngine {
     }
 
     const entry = {
-      seq: ++this.frameSeq,
-      ts: this.simTime,
-      busId: bs.id,
-      protocol: bs.protocol,
-      busChannel: bs.activeChannel,
-      msgId: msg.id,
-      msgName: msg.name,
-      src: msg.src,
-      dst: activeDests,
-      ok,
-      isError: !ok,
-      isFailover,
-      isGateway: isGatewayCopy,
-      errReason,
-      headerLabel: decoded.headerLabel,
+      seq: ++this.frameSeq, ts: this.simTime, busId: bs.id, protocol: bs.protocol,
+      busChannel: bs.activeChannel, msgId: msg.id, msgName: msg.name,
+      src: msg.src, dst: activeDests, ok, isError: !ok, isFailover, isGateway: isGatewayCopy,
+      errReason, headerLabel: decoded.headerLabel,
       summary: ok ? (built.summary || msg.name) : errReason,
-      decoded,
-      signals: built.signals || {},
-      wireUs: decoded.wireUs,
+      decoded, signals: built.signals || {}, wireUs: decoded.wireUs,
     };
-
     this._recordLog(entry, bs, spawnVisuals);
 
-    // Gateway forwarding: if a Layer 1 frame reaches a powered gateway node, bridge onto Layer 3 GbE
+    // Gateway forwarding (Layer 1->3 GbE/FC OR Automotive GWM HS-CAN1->HS-CAN3)
     if (ok && msg.gatewayForward && !isGatewayCopy) {
       const gw = msg.gatewayForward;
       const gwNode = this.nodeState.get(gw.viaNode);
@@ -681,16 +646,30 @@ export class BusSimEngine {
           src: gw.viaNode,
           dst: gw.toDst,
           periodMs: msg.periodMs,
-          build: () => ({
-            vlan: 30,
-            pcp: 4,
-            service: `GW.${msg.id}`,
-            payloadText: JSON.stringify(Object.fromEntries(
-              Object.entries(built.signals || {}).map(([k, v]) => [k, v.formatted ?? v.value])
-            )),
-            summary: `Bridged from ${bs.name}: ${built.summary || msg.name}`,
-            signals: built.signals,
-          }),
+          build: () => {
+            if (targetBus.protocol === 'CAN11') {
+              return {
+                id11: built.id11 ?? 0x201,
+                dataBytes: built.dataBytes || [0, 0, 0, 0, 0, 0, 0, 0],
+                summary: `GWM←${bs.id}: ${built.summary || msg.name}`,
+                signals: built.signals,
+              };
+            }
+            if (targetBus.protocol === 'FC') {
+              return {
+                dId: 0x010900, sId: 0x010100, streamName: `ICP.GW.${msg.id}`,
+                payloadText: JSON.stringify(Object.fromEntries(Object.entries(built.signals || {}).map(([k, v]) => [k, v.formatted ?? v.value]))),
+                summary: `Bridged from ${bs.name}: ${built.summary || msg.name}`,
+                signals: built.signals,
+              };
+            }
+            return {
+              vlan: 30, pcp: 4, service: `GW.${msg.id}`,
+              payloadText: JSON.stringify(Object.fromEntries(Object.entries(built.signals || {}).map(([k, v]) => [k, v.formatted ?? v.value]))),
+              summary: `Bridged from ${bs.name}: ${built.summary || msg.name}`,
+              signals: built.signals,
+            };
+          },
         }, spawnVisuals, true);
       }
     }
@@ -704,32 +683,21 @@ export class BusSimEngine {
     const hist = this.busHistory.get(bs.id);
     if (hist) {
       hist.push({
-        ts: entry.ts,
-        wireUs: entry.wireUs,
-        ok: entry.ok,
-        isFailover: entry.isFailover,
-        isGateway: entry.isGateway,
-        label: entry.msgName || entry.msgId,
+        ts: entry.ts, wireUs: entry.wireUs, ok: entry.ok,
+        isFailover: entry.isFailover, isGateway: entry.isGateway, label: entry.msgName || entry.msgId,
       });
       if (hist.length > MAX_BUS_HISTORY) hist.shift();
     }
 
-    if (spawnVisuals && this.activePackets.length < 42) {
+    if (spawnVisuals && this.activePackets.length < 44) {
       const dstList = entry.dst.length ? entry.dst : [entry.src];
       for (const dstId of dstList.slice(0, 2)) {
         if (dstId === 'ALL') continue;
         this.activePackets.push({
-          id: `${entry.seq}-${dstId}`,
-          busId: bs.id,
-          protocol: bs.protocol,
-          src: entry.src,
-          dst: dstId,
-          progress: 0,
+          id: `${entry.seq}-${dstId}`, busId: bs.id, protocol: bs.protocol,
+          src: entry.src, dst: dstId, progress: 0,
           color: !entry.ok ? '#ef4444' : entry.isFailover ? '#fbbf24' : entry.isGateway ? '#38bdf8' : BUS_META[bs.protocol].color,
-          isError: !entry.ok,
-          isFailover: entry.isFailover,
-          isGateway: entry.isGateway,
-          frame: entry,
+          isError: !entry.ok, isFailover: entry.isFailover, isGateway: entry.isGateway, frame: entry,
         });
       }
     }

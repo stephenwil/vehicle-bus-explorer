@@ -4,5 +4,6 @@
 
 import './air_packs.js';
 import './ground_packs.js';
+import './companion_packs.js';
 
 export { getVehiclePack, listVehiclePacks, resolveVariantConfig } from '../core/pack_registry.js';
