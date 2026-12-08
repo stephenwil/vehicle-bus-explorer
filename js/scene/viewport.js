@@ -229,13 +229,14 @@ export class BusViewport3D {
     this.xray = enabled;
     if (!this.modelData) return;
     const M = this.modelData.materials;
-    M.hull.opacity = enabled ? 0.24 : 0.94;
+    M.hull.opacity = enabled ? 0.22 : 0.94;
     M.hull.depthWrite = !enabled;
-    M.accent.opacity = enabled ? 0.32 : 0.96;
+    M.accent.opacity = enabled ? 0.28 : 0.96;
     M.accent.depthWrite = !enabled;
-    M.dark.opacity = enabled ? 0.48 : 0.98;
+    M.dark.opacity = enabled ? 0.44 : 0.98;
     M.dark.depthWrite = !enabled;
-    M.edge.opacity = enabled ? 0.45 : 0.18;
+    M.edge.opacity = enabled ? 0.50 : 0.16;
+    if (M.rib) M.rib.opacity = enabled ? 0.26 : 0.0;
   }
 
   setProtocolVisible(proto, visible) {

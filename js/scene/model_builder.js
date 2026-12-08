@@ -1,97 +1,350 @@
-// Procedural Three.js r170 3D Vehicle Models (all 12 platforms: 9 military + Typhoon, F-35, Ford Ranger)
+// Sculptural Procedural Three.js r170 3D Vehicle Models (all 12 platforms)
 // Coordinate convention: +X = Nose/Front, +Y = Up, +Z = Starboard/Right.
-// Every model returns { root, hullMeshes, anim: { rotors, props, turret, gun, wheels }, camDist }.
+// Uses multi-station lofted bodies, beveled side/top silhouettes, swept airfoil wings,
+// wrapped continuous tank tracks, and detailed spoked wheels for crisp X-Ray & Solid outlines.
+// Every model returns { root, hullMeshes, materials, anim: { rotors, props, turret, gun, wheels }, camDist }.
 
 import * as THREE from 'three';
 
 function makeMaterials(domain, accentHex) {
-  const hullColor = domain === 'air' ? 0x4b5c6b : domain === 'civil' ? 0x8a5a2b : 0x5c6352;
-  const darkColor = 0x1e2631;
+  const hullColor = domain === 'air' ? 0x4b6278 : domain === 'civil' ? 0x9c6632 : 0x5c6852;
+  const darkColor = 0x1e293b;
   const glassColor = 0x38bdf8;
+  const edgeColor = domain === 'air' ? 0x7dd3fc : domain === 'civil' ? 0xfbbf24 : 0x94a3b8;
   return {
     hull: new THREE.MeshStandardMaterial({
       color: hullColor,
-      roughness: 0.55,
-      metalness: 0.25,
+      roughness: 0.52,
+      metalness: 0.28,
       transparent: true,
-      opacity: 0.26,
+      opacity: 0.22,
       depthWrite: false,
       side: THREE.DoubleSide,
     }),
     accent: new THREE.MeshStandardMaterial({
-      color: accentHex || (domain === 'civil' ? 0x334155 : 0x3b4856),
-      roughness: 0.6,
-      metalness: 0.3,
+      color: accentHex || (domain === 'civil' ? 0x334155 : 0x3a4d60),
+      roughness: 0.58,
+      metalness: 0.32,
       transparent: true,
-      opacity: 0.34,
+      opacity: 0.28,
       depthWrite: false,
+      side: THREE.DoubleSide,
     }),
     dark: new THREE.MeshStandardMaterial({
       color: darkColor,
       roughness: 0.72,
       metalness: 0.35,
       transparent: true,
-      opacity: 0.48,
+      opacity: 0.44,
       depthWrite: false,
     }),
     glass: new THREE.MeshStandardMaterial({
       color: glassColor,
       emissive: 0x0ea5e9,
-      emissiveIntensity: 0.18,
-      roughness: 0.15,
-      metalness: 0.5,
+      emissiveIntensity: 0.22,
+      roughness: 0.14,
+      metalness: 0.55,
       transparent: true,
       opacity: 0.34,
       depthWrite: false,
     }),
-    edge: new THREE.LineBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.42 }),
+    edge: new THREE.LineBasicMaterial({ color: edgeColor, transparent: true, opacity: 0.48 }),
+    rib: new THREE.LineBasicMaterial({ color: edgeColor, transparent: true, opacity: 0.26 }),
   };
 }
 
-function addPart(parent, geo, mat, pos = [0, 0, 0], rot = [0, 0, 0], edgeMat = null, hullList = null) {
+function addPart(parent, geo, mat, pos = [0, 0, 0], rot = [0, 0, 0], edgeMat = null, hullList = null, edgeAngle = 18) {
   const m = new THREE.Mesh(geo, mat);
   m.position.set(pos[0], pos[1], pos[2]);
   m.rotation.set(rot[0], rot[1], rot[2]);
   parent.add(m);
   if (hullList) hullList.push(m);
   if (edgeMat) {
-    const edges = new THREE.EdgesGeometry(geo, 22);
-    const line = new THREE.LineSegments(edges, edgeMat);
-    m.add(line);
+    const edges = new THREE.EdgesGeometry(geo, edgeAngle);
+    m.add(new THREE.LineSegments(edges, edgeMat));
   }
   return m;
 }
 
-function makeRotor(blades, radius, hubMat, bladeMat) {
+// ── Sculptural Geometry Helpers ──────────────────────────────────────────────
+
+// 1. Multi-station lofted fuselage/pod along X with automatic blueprint rib & chine lines.
+// stations: Array of { x, y, w, ht, hb, chine? }
+// profile: 'round' | 'chine' | 'oval' | 'canopy'
+function addLoftedBody(parent, stations, mat, edgeMat, ribMat, hullList, profile = 'round', radialSegs = 16) {
+  const ringPts = (st) => {
+    const pts = [];
+    const w = Math.max(0.015, st.w);
+    const ht = Math.max(0.015, st.ht);
+    const hb = Math.max(0.015, st.hb);
+    if (profile === 'chine') {
+      // Crisp 8-point stealth hexagonal chined cross-section (F-35!)
+      const c = st.chine ?? 0.42;
+      const flat = st.flat ?? 0.46;
+      return [
+        [st.x, st.y + ht, 0],
+        [st.x, st.y + ht * 0.84, w * flat],
+        [st.x, st.y + ht * 0.16, w * 0.86],
+        [st.x, st.y - hb * 0.04, w],          // sharp stealth chine edge!
+        [st.x, st.y - hb * 0.72, w * (1 - c)],
+        [st.x, st.y - hb, 0],
+        [st.x, st.y - hb * 0.72, -w * (1 - c)],
+        [st.x, st.y - hb * 0.04, -w],         // sharp stealth chine edge!
+        [st.x, st.y + ht * 0.16, -w * 0.86],
+        [st.x, st.y + ht * 0.84, -w * flat],
+      ];
+    }
+    if (profile === 'canopy') {
+      // Rounded dome canopy sitting cleanly on sill
+      for (let i = 0; i < radialSegs; i++) {
+        const a = (i / radialSegs) * Math.PI * 2;
+        const cz = Math.sin(a) * w;
+        const cy = Math.cos(a) >= 0 ? Math.cos(a) * ht : Math.cos(a) * hb;
+        pts.push([st.x, st.y + cy, cz]);
+      }
+      return pts;
+    }
+    // Smooth elliptical / flattened-belly fuselage cross-section
+    for (let i = 0; i < radialSegs; i++) {
+      const a = (i / radialSegs) * Math.PI * 2;
+      const sinA = Math.sin(a);
+      const cosA = Math.cos(a);
+      const flatBot = st.flatBot ?? 0;
+      let py = cosA >= 0 ? cosA * ht : cosA * hb;
+      if (flatBot > 0 && cosA < -0.55) py = -hb * (1 - flatBot * 0.18);
+      pts.push([st.x, st.y + py, sinA * w]);
+    }
+    return pts;
+  };
+
+  const rings = stations.map(ringPts);
+  const segs = rings[0].length;
+  const positions = [];
+  const indices = [];
+
+  for (const r of rings) {
+    for (const p of r) positions.push(p[0], p[1], p[2]);
+  }
+  for (let s = 0; s < rings.length - 1; s++) {
+    const a0 = s * segs;
+    const b0 = (s + 1) * segs;
+    for (let i = 0; i < segs; i++) {
+      const i2 = (i + 1) % segs;
+      indices.push(a0 + i, b0 + i, b0 + i2);
+      indices.push(a0 + i, b0 + i2, a0 + i2);
+    }
+  }
+  // End caps
+  const capRing = (ringIdx, flip) => {
+    const base = ringIdx * segs;
+    const cIdx = positions.length / 3;
+    const st = stations[ringIdx];
+    positions.push(st.x, st.y, 0);
+    for (let i = 0; i < segs; i++) {
+      const i2 = (i + 1) % segs;
+      if (flip) indices.push(cIdx, base + i2, base + i);
+      else indices.push(cIdx, base + i, base + i2);
+    }
+  };
+  capRing(0, false);
+  capRing(rings.length - 1, true);
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+
+  const mesh = new THREE.Mesh(geo, mat);
+  parent.add(mesh);
+  if (hullList) hullList.push(mesh);
+
+  // Blueprint silhouette spine, belly, chine longitudinal lines + key bulkhead station rings
+  if (edgeMat) {
+    const keyVerts = profile === 'chine'
+      ? [0, 3, 5, 7] // dorsal ridge, port/stbd chines, keel
+      : [0, Math.floor(segs / 4), Math.floor(segs / 2), Math.floor((3 * segs) / 4)];
+    for (const vi of keyVerts) {
+      const linePts = rings.map(r => new THREE.Vector3(r[vi][0], r[vi][1], r[vi][2]));
+      const lg = new THREE.BufferGeometry().setFromPoints(linePts);
+      mesh.add(new THREE.Line(lg, edgeMat));
+    }
+  }
+  if (ribMat) {
+    const step = Math.max(1, Math.floor(rings.length / 6));
+    for (let s = 1; s < rings.length - 1; s += step) {
+      const loopPts = [...rings[s], rings[s][0]].map(p => new THREE.Vector3(p[0], p[1], p[2]));
+      const rg = new THREE.BufferGeometry().setFromPoints(loopPts);
+      mesh.add(new THREE.Line(rg, ribMat));
+    }
+  }
+  return mesh;
+}
+
+// 2. Extrude a 2D side-profile (x, y) symmetrically across Z (-width/2 .. +width/2)
+function makeSideExtrude(ptsXY, width, bevel = 0.04) {
+  const shape = new THREE.Shape();
+  ptsXY.forEach(([x, y], i) => (i === 0 ? shape.moveTo(x, y) : shape.lineTo(x, y)));
+  shape.closePath();
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: Math.max(0.02, width - bevel * 2),
+    bevelEnabled: bevel > 0,
+    bevelThickness: bevel,
+    bevelSize: bevel,
+    bevelSegments: 2,
+  });
+  geo.translate(0, 0, -(width - bevel * 2) * 0.5);
+  return geo;
+}
+
+// 3. Extrude a 2D top-planform (x, z) vertically along Y (0 .. height)
+function makeTopExtrude(ptsXZ, height, bevel = 0.04) {
+  const shape = new THREE.Shape();
+  // Note: rotateX(Math.PI / 2) maps shape (x, y) -> world (x, 0, +y) and depth -> -Y!
+  ptsXZ.forEach(([x, z], i) => (i === 0 ? shape.moveTo(x, z) : shape.lineTo(x, z)));
+  shape.closePath();
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: Math.max(0.02, height - bevel * 2),
+    bevelEnabled: bevel > 0,
+    bevelThickness: bevel,
+    bevelSize: bevel,
+    bevelSegments: 2,
+  });
+  geo.rotateX(Math.PI / 2);
+  geo.translate(0, height * 0.5, 0);
+  return geo;
+}
+
+// 4. Swept, tapered 3D airfoil-section wing (mirrored left & right automatically)
+function addSweptWingPair(parent, spec, mat, edgeMat, hullList) {
+  // spec: { xRootLe, xRootTe, zRoot, yRoot, xTipLe, xTipTe, zTip, yTip, tRoot, tTip }
+  const buildSide = (sign) => {
+    const rLen = spec.xRootLe - spec.xRootTe;
+    const tLen = spec.xTipLe - spec.xTipTe;
+    // 6-point airfoil profile (sharp LE, high camber at 30%, trailing edge)
+    const airfoil = (xLe, chord, yMid, z, t) => [
+      [xLe, yMid, z],
+      [xLe - chord * 0.25, yMid + t * 0.62, z],
+      [xLe - chord * 0.65, yMid + t * 0.42, z],
+      [xLe - chord, yMid, z],
+      [xLe - chord * 0.65, yMid - t * 0.28, z],
+      [xLe - chord * 0.25, yMid - t * 0.38, z],
+    ];
+    const r0 = airfoil(spec.xRootLe, rLen, spec.yRoot, sign * spec.zRoot, spec.tRoot);
+    const r1 = airfoil(spec.xTipLe, tLen, spec.yTip, sign * spec.zTip, spec.tTip);
+    const positions = [...r0.flat(), ...r1.flat()];
+    const indices = [];
+    const n = 6;
+    for (let i = 0; i < n; i++) {
+      const i2 = (i + 1) % n;
+      if (sign > 0) {
+        indices.push(i, n + i, n + i2, i, n + i2, i2);
+      } else {
+        indices.push(i, n + i2, n + i, i, i2, n + i2);
+      }
+    }
+    // Tip cap
+    const tc = positions.length / 3;
+    positions.push((spec.xTipLe + spec.xTipTe) * 0.5, spec.yTip, sign * spec.zTip);
+    for (let i = 0; i < n; i++) {
+      const i2 = (i + 1) % n;
+      if (sign > 0) indices.push(tc, n + i2, n + i);
+      else indices.push(tc, n + i, n + i2);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+    addPart(parent, geo, mat, [0, 0, 0], [0, 0, 0], edgeMat, hullList, 16);
+  };
+  buildSide(1);
+  buildSide(-1);
+}
+
+// 5. Detailed tire + alloy rim / hub wheel (axis along Z, rolls around Z)
+function makeDetailedWheel(radius, width, tireMat, rimMat, edgeMat, hullList) {
   const g = new THREE.Group();
-  const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.26, 0.22, 12), hubMat);
+  const tire = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, width, 20), tireMat);
+  tire.rotation.x = Math.PI / 2;
+  g.add(tire);
+  if (hullList) hullList.push(tire);
+  if (edgeMat) tire.add(new THREE.LineSegments(new THREE.EdgesGeometry(tire.geometry, 24), edgeMat));
+
+  const rim = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.56, radius * 0.56, width * 1.03, 12), rimMat);
+  rim.rotation.x = Math.PI / 2;
+  g.add(rim);
+  if (hullList) hullList.push(rim);
+  if (edgeMat) rim.add(new THREE.LineSegments(new THREE.EdgesGeometry(rim.geometry, 24), edgeMat));
+
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.2, radius * 0.2, width * 1.07, 8), tireMat);
+  hub.rotation.x = Math.PI / 2;
+  g.add(hub);
+  if (hullList) hullList.push(hub);
+  return g;
+}
+
+// 6. Authentic sloped-front / sloped-rear wrapped continuous tank track assembly
+function makeWrappedTrack(xFront, xRear, yBot, yTop, zOff, width, roadCount, mat, rimMat, edgeMat, hullList) {
+  const g = new THREE.Group();
+  const h = yTop - yBot;
+  // Classic armored track silhouette: raised front drive sprocket + sloped toe + flat ground run + raised rear idler
+  const trackPts = [
+    [xFront, yTop - h * 0.12],
+    [xFront - h * 0.36, yBot],
+    [xRear + h * 0.34, yBot],
+    [xRear, yTop - h * 0.16],
+    [xRear + h * 0.15, yTop],
+    [xFront - h * 0.15, yTop],
+  ];
+  const geo = makeSideExtrude(trackPts, width, 0.03);
+  addPart(g, geo, mat, [0, 0, zOff], [0, 0, 0], edgeMat, hullList, 20);
+
+  // Road wheels along bottom run + elevated front sprocket & rear idler
+  const rwR = h * 0.34;
+  const xStart = xRear + h * 0.52;
+  const xEnd = xFront - h * 0.52;
+  for (let i = 0; i < roadCount; i++) {
+    const x = xStart + (i / Math.max(1, roadCount - 1)) * (xEnd - xStart);
+    const w = new THREE.Mesh(new THREE.CylinderGeometry(rwR, rwR, width * 1.04, 14), rimMat);
+    w.rotation.x = Math.PI / 2;
+    w.position.set(x, yBot + rwR + 0.03, zOff);
+    g.add(w);
+    if (hullList) hullList.push(w);
+    if (edgeMat) w.add(new THREE.LineSegments(new THREE.EdgesGeometry(w.geometry, 26), edgeMat));
+  }
+  for (const [sx, sy] of [[xFront - h * 0.18, yTop - rwR * 0.95], [xRear + h * 0.18, yTop - rwR * 0.98]]) {
+    const sp = new THREE.Mesh(new THREE.CylinderGeometry(rwR * 0.88, rwR * 0.88, width * 1.05, 12), rimMat);
+    sp.rotation.x = Math.PI / 2;
+    sp.position.set(sx, sy, zOff);
+    g.add(sp);
+    if (hullList) hullList.push(sp);
+  }
+  return g;
+}
+
+// 7. Swept-tip helicopter rotor or scimitar propeller
+function makeRotor(blades, radius, hubMat, bladeMat, chord = 0.2, sweptTip = false) {
+  const g = new THREE.Group();
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.24, 0.2, 12), hubMat);
   g.add(hub);
   for (let i = 0; i < blades; i++) {
     const a = (i / blades) * Math.PI * 2;
-    const b = new THREE.Mesh(new THREE.BoxGeometry(radius, 0.04, 0.22), bladeMat);
-    b.position.set(Math.cos(a) * (radius * 0.5), 0, Math.sin(a) * (radius * 0.5));
-    b.rotation.y = -a;
-    g.add(b);
+    const arm = new THREE.Group();
+    arm.rotation.y = -a;
+    const b = new THREE.Mesh(new THREE.BoxGeometry(radius * (sweptTip ? 0.86 : 1.0), 0.035, chord), bladeMat);
+    b.position.set(radius * (sweptTip ? 0.43 : 0.5), 0, 0);
+    arm.add(b);
+    if (sweptTip) {
+      const tip = new THREE.Mesh(new THREE.BoxGeometry(radius * 0.16, 0.035, chord * 0.85), bladeMat);
+      tip.position.set(radius * 0.92, -0.02, 0.05);
+      tip.rotation.y = -0.32;
+      arm.add(tip);
+    }
+    g.add(arm);
   }
   return g;
 }
 
-function makeTrackAssembly(length, height, width, zOffset, mat, edgeMat, hullList) {
-  const g = new THREE.Group();
-  addPart(g, new THREE.BoxGeometry(length, height, width), mat, [0, height * 0.5 - 0.65, zOffset], [0, 0, 0], edgeMat, hullList);
-  // Road wheels visual disks
-  const count = Math.max(5, Math.round(length * 1.1));
-  for (let i = 0; i < count; i++) {
-    const x = -length * 0.42 + (i / (count - 1)) * length * 0.84;
-    const w = new THREE.Mesh(new THREE.CylinderGeometry(height * 0.42, height * 0.42, width * 1.04, 12), mat);
-    w.rotation.x = Math.PI / 2;
-    w.position.set(x, height * 0.45 - 0.65, zOffset);
-    g.add(w);
-    hullList.push(w);
-  }
-  return g;
-}
-
+// ── Main Builder (All 12 Vehicles) ───────────────────────────────────────────
 export function buildVehicleModel(modelType, variantId) {
   const root = new THREE.Group();
   const hullMeshes = [];
@@ -101,328 +354,674 @@ export function buildVehicleModel(modelType, variantId) {
   const M = makeMaterials(domain);
   let camDist = 11.5;
 
-  if (modelType === 'uh60') {
-    camDist = 11.2;
-    // Main cabin + tapered nose + tail boom
-    addPart(root, new THREE.BoxGeometry(4.6, 1.55, 1.75), M.hull, [0.7, 0.15, 0], [0, 0, 0], M.edge, hullMeshes);
-    addPart(root, new THREE.CylinderGeometry(0.45, 0.92, 2.0, 6), M.hull, [3.7, -0.05, 0], [0, 0, -Math.PI / 2], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.5, 0.72, 1.58), M.glass, [3.1, 0.45, 0], [0, 0, -0.22], null, hullMeshes);
-    // Twin T700 engine nacelles
-    addPart(root, new THREE.CylinderGeometry(0.32, 0.34, 2.3, 10), M.accent, [-0.1, 1.05, 0.62], [0, 0, Math.PI / 2], M.edge, hullMeshes);
-    addPart(root, new THREE.CylinderGeometry(0.32, 0.34, 2.3, 10), M.accent, [-0.1, 1.05, -0.62], [0, 0, Math.PI / 2], M.edge, hullMeshes);
-    // Tail boom + canted vertical fin + stabilator
-    addPart(root, new THREE.CylinderGeometry(0.22, 0.5, 5.2, 8), M.hull, [-4.0, 0.3, 0], [0, 0, Math.PI / 2], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.1, 1.8, 0.16), M.accent, [-6.2, 1.0, 0], [0, 0, 0.25], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(0.75, 0.1, 2.8), M.accent, [-6.3, 0.35, 0], [0, 0, 0], M.edge, hullMeshes);
-    // Landing gear
-    addPart(root, new THREE.CylinderGeometry(0.32, 0.32, 0.24, 14), M.dark, [1.6, -0.85, 1.15], [Math.PI / 2, 0, 0], null, hullMeshes);
-    addPart(root, new THREE.CylinderGeometry(0.32, 0.32, 0.24, 14), M.dark, [1.6, -0.85, -1.15], [Math.PI / 2, 0, 0], null, hullMeshes);
-    addPart(root, new THREE.CylinderGeometry(0.2, 0.2, 0.18, 12), M.dark, [-5.6, -0.55, 0], [Math.PI / 2, 0, 0], null, hullMeshes);
-    // ESSS stub wings for MH-60M DAP
-    if (variantId === 'mh60m_dap') {
-      addPart(root, new THREE.BoxGeometry(0.95, 0.18, 5.0), M.accent, [0.45, 0.15, 0], [0, 0, 0], M.edge, hullMeshes);
+  // ── 1. EUROFIGHTER TYPHOON ─────────────────────────────────────────────────
+  if (modelType === 'typhoon') {
+    camDist = 11.4;
+    // 13-station sleek ogive radome -> dorsal spine -> twin-EJ200 aft fuselage
+    addLoftedBody(root, [
+      { x: 5.75, y: -0.02, w: 0.03, ht: 0.03, hb: 0.03 },
+      { x: 5.15, y: -0.02, w: 0.28, ht: 0.27, hb: 0.26 },
+      { x: 4.25, y: -0.01, w: 0.52, ht: 0.46, hb: 0.42 },
+      { x: 3.30, y: 0.02,  w: 0.62, ht: 0.54, hb: 0.48 },
+      { x: 2.35, y: 0.05,  w: 0.68, ht: 0.58, hb: 0.48, flatBot: 0.7 },
+      { x: 1.15, y: 0.06,  w: 0.76, ht: 0.64, hb: 0.52, flatBot: 0.8 },
+      { x: -0.35, y: 0.05, w: 0.84, ht: 0.66, hb: 0.50, flatBot: 0.8 },
+      { x: -1.95, y: 0.04, w: 0.88, ht: 0.62, hb: 0.46, flatBot: 0.8 },
+      { x: -3.25, y: 0.02, w: 0.84, ht: 0.56, hb: 0.44, flatBot: 0.8 },
+      { x: -3.95, y: 0.00, w: 0.78, ht: 0.46, hb: 0.40 },
+    ], M.hull, M.edge, M.rib, hullMeshes, 'round', 16);
+
+    // Sculpted teardrop bubble canopy (elongated for Typhoon T3 twin-seat)
+    const twin = variantId === 'twin_seat';
+    addLoftedBody(root, [
+      { x: 3.55, y: 0.44, w: 0.06, ht: 0.06, hb: 0.03 },
+      { x: 3.05, y: 0.48, w: 0.34, ht: 0.38, hb: 0.06 },
+      { x: twin ? 2.25 : 2.55, y: 0.52, w: 0.40, ht: 0.44, hb: 0.08 },
+      { x: twin ? 1.40 : 1.95, y: 0.50, w: 0.36, ht: 0.36, hb: 0.08 },
+      { x: twin ? 0.65 : 1.35, y: 0.46, w: 0.14, ht: 0.12, hb: 0.04 },
+    ], M.glass, M.edge, null, hullMeshes, 'canopy', 14);
+
+    // Signature underside rectangular bifurcated chin intake + splitter lip
+    const intakePts = [
+      [2.65, -0.32], [2.42, -0.78], [0.15, -0.74], [-0.45, -0.46], [2.55, -0.30],
+    ];
+    addPart(root, makeSideExtrude(intakePts, 1.04, 0.03), M.dark, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes);
+
+    // Compound swept delta wing (authentic 53° leading-edge sweep, airfoil section)
+    addSweptWingPair(root, {
+      xRootLe: 1.65, xRootTe: -3.55, zRoot: 0.72, yRoot: -0.08,
+      xTipLe: -2.05, xTipTe: -3.42, zTip: 4.25, yTip: -0.10,
+      tRoot: 0.24, tTip: 0.08,
+    }, M.accent, M.edge, hullMeshes);
+
+    // Wingtip Praetorian DASS ESM/ECM pods (flush on delta wingtips)
+    for (const s of [1, -1]) {
+      const pod = addLoftedBody(root, [
+        { x: -1.65, y: -0.10, w: 0.03, ht: 0.03, hb: 0.03 },
+        { x: -2.05, y: -0.10, w: 0.11, ht: 0.11, hb: 0.11 },
+        { x: -3.40, y: -0.10, w: 0.11, ht: 0.11, hb: 0.11 },
+        { x: -3.72, y: -0.10, w: 0.04, ht: 0.04, hb: 0.04 },
+      ], M.dark, M.edge, null, hullMeshes, 'round', 10);
+      pod.position.z = s * 4.25;
     }
-    // 4-blade main rotor + tail rotor
-    const mr = makeRotor(4, 5.2, M.dark, M.dark);
-    mr.position.set(0.6, 1.55, 0);
+
+    // Forward swept active canards (foreplanes)
+    addSweptWingPair(root, {
+      xRootLe: 3.55, xRootTe: 2.72, zRoot: 0.56, yRoot: 0.12,
+      xTipLe: 2.98, xTipTe: 2.54, zTip: 1.58, yTip: 0.16,
+      tRoot: 0.08, tTip: 0.04,
+    }, M.accent, M.edge, hullMeshes);
+
+    // Tall swept trapezoidal single vertical fin + top ECM fairing
+    const finPts = [
+      [-1.75, 0.56], [-3.42, 2.55], [-4.02, 2.55], [-3.82, 0.44],
+    ];
+    addPart(root, makeSideExtrude(finPts, 0.14, 0.025), M.accent, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes);
+
+    // Twin EJ200 convergent-divergent exhaust nozzles
+    for (const z of [0.38, -0.38]) {
+      addPart(root, new THREE.CylinderGeometry(0.28, 0.34, 0.82, 14), M.dark, [-4.32, -0.02, z], [0, 0, Math.PI / 2], M.edge, hullMeshes);
+    }
+
+  // ── 2. F-35 LIGHTNING II (A / B STOVL / C CARRIER) ─────────────────────────
+  } else if (modelType === 'f35') {
+    camDist = 11.4;
+    const isB = variantId === 'f35b';
+    const isC = variantId === 'f35c';
+    const span = isC ? 4.95 : 4.05;
+
+    // 13-station true stealth CHINED hexagonal fuselage (sharp side chines nose-to-tail!)
+    addLoftedBody(root, [
+      { x: 5.55, y: -0.04, w: 0.03, ht: 0.03, hb: 0.03 },
+      { x: 4.85, y: -0.04, w: 0.36, ht: 0.25, hb: 0.22 },
+      { x: 3.85, y: -0.02, w: 0.68, ht: 0.42, hb: 0.34 },
+      { x: 2.75, y: 0.00,  w: 0.92, ht: 0.52, hb: 0.44 },
+      { x: 1.75, y: 0.02,  w: 1.24, ht: 0.62, hb: 0.54 }, // DSI intake widening
+      { x: 0.55, y: 0.04,  w: 1.32, ht: isB ? 0.72 : 0.64, hb: 0.58 }, // F-35B deeper LiftFan spine
+      { x: -0.95, y: 0.04, w: 1.28, ht: 0.62, hb: 0.56 },
+      { x: -2.45, y: 0.03, w: 1.15, ht: 0.56, hb: 0.48 },
+      { x: -3.55, y: 0.02, w: 0.96, ht: 0.46, hb: 0.40 },
+      { x: -4.05, y: 0.01, w: 0.64, ht: 0.38, hb: 0.36 },
+    ], M.hull, M.edge, M.rib, hullMeshes, 'chine');
+
+    // Frameless gold-tinted teardrop stealth canopy
+    addLoftedBody(root, [
+      { x: 3.72, y: 0.42, w: 0.06, ht: 0.06, hb: 0.02 },
+      { x: 3.20, y: 0.46, w: 0.38, ht: 0.40, hb: 0.06 },
+      { x: 2.55, y: 0.48, w: 0.42, ht: 0.44, hb: 0.06 },
+      { x: 1.85, y: 0.46, w: 0.34, ht: 0.30, hb: 0.04 },
+      { x: 1.25, y: 0.44, w: 0.10, ht: 0.08, hb: 0.02 },
+    ], M.glass, M.edge, null, hullMeshes, 'canopy', 14);
+
+    // Faceted sapphire EOTS chin targeting housing
+    addPart(root, new THREE.OctahedronGeometry(0.22, 0), M.glass, [3.98, -0.44, 0], [0, Math.PI / 4, 0], M.edge, hullMeshes);
+
+    // Twin forward-swept DSI (Diverterless Supersonic Inlet) cheek intake cowls
+    for (const s of [1, -1]) {
+      const dsiPts = [
+        [2.28, s * 0.78], [1.85, s * 1.24], [0.75, s * 1.28], [0.75, s * 0.88],
+      ];
+      addPart(root, makeTopExtrude(dsiPts, 0.44, 0.025), M.accent, [0, -0.02, 0], [0, 0, 0], M.edge, hullMeshes);
+    }
+
+    // F-35B STOVL dorsal LiftFan clam-shell hatch door hinged open behind canopy
+    if (isB) {
+      addPart(root, new THREE.BoxGeometry(1.32, 0.09, 1.04), M.dark, [0.92, 0.90, 0], [0, 0, 0.36], M.edge, hullMeshes);
+      addPart(root, new THREE.CylinderGeometry(0.44, 0.44, 0.14, 16), M.accent, [0.95, 0.64, 0], [0, 0, 0], M.edge, hullMeshes);
+    }
+
+    // Authentic stealth trapezoidal diamond wings (extra span on F-35C)
+    addSweptWingPair(root, {
+      xRootLe: 1.35, xRootTe: -2.25, zRoot: 1.15, yRoot: 0.02,
+      xTipLe: -0.58, xTipTe: -1.88, zTip: span, yTip: 0.00,
+      tRoot: 0.22, tTip: 0.07,
+    }, M.accent, M.edge, hullMeshes);
+
+    // Sawtooth-aligned stealth horizontal stabilators
+    addSweptWingPair(root, {
+      xRootLe: -2.65, xRootTe: -3.95, zRoot: 0.92, yRoot: 0.04,
+      xTipLe: -3.45, xTipTe: -4.25, zTip: isC ? 2.85 : 2.55, yTip: 0.02,
+      tRoot: 0.12, tTip: 0.05,
+    }, M.accent, M.edge, hullMeshes);
+
+    // Twin 26° outward-canted stealth trapezoidal vertical tails (hinged right at tail root!)
+    const f35Fin = [
+      [-2.35, 0.0], [-3.52, 1.66], [-4.22, 1.66], [-3.88, 0.0],
+    ];
+    addPart(root, makeSideExtrude(f35Fin, 0.11, 0.02), M.accent, [0, 0.34, 0.72], [0.44, 0, 0], M.edge, hullMeshes);
+    addPart(root, makeSideExtrude(f35Fin, 0.11, 0.02), M.accent, [0, 0.34, -0.72], [-0.44, 0, 0], M.edge, hullMeshes);
+
+    // Single massive F135 serrated nozzle (angled down on F-35B 3BSM)
+    addPart(root, new THREE.CylinderGeometry(0.42, 0.48, 0.92, 12), M.dark, [-4.38, isB ? -0.10 : 0.0, 0], [0, 0, isB ? Math.PI / 2 - 0.26 : Math.PI / 2], M.edge, hullMeshes);
+
+  // ── 3. FORD RANGER WILDTRAK (PX2 / PX3 / NEXT-GEN) ─────────────────────────
+  } else if (modelType === 'ranger') {
+    camDist = 7.4;
+    // Authentic double-cab pickup side silhouette with front/rear wheel-arch cutouts & sloped hood!
+    const bodyPts = [
+      [-2.52, -0.18], [-2.52, 0.62], [-0.72, 0.64],  // Rear tailgate & open load tub rail
+      [-0.72, 1.24], [0.58, 1.26], [1.14, 0.66],     // Double-cab roof + raked windshield A-pillar
+      [2.28, 0.56], [2.48, 0.34], [2.46, -0.16],     // Sculpted hood + Ford grille nose + front bumper
+      [2.16, -0.22], [2.04, 0.18], [1.80, 0.30], [1.46, 0.30], [1.22, 0.18], [1.10, -0.24], // Front wheel arch
+      [-1.02, -0.24], [-1.14, 0.18], [-1.38, 0.30], [-1.72, 0.30], [-1.96, 0.18], [-2.08, -0.22], // Rear wheel arch
+    ];
+    addPart(root, makeSideExtrude(bodyPts, 1.84, 0.06), M.hull, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes, 22);
+
+    // Recessed cab windshield + wraparound side glasshouse
+    const glassPts = [
+      [-0.64, 0.70], [-0.62, 1.18], [0.54, 1.20], [1.08, 0.68],
+    ];
+    addPart(root, makeSideExtrude(glassPts, 1.72, 0.02), M.glass, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes);
+
+    // Wildtrak aerodynamic swept sports bar sailplane behind cab
+    const barPts = [
+      [-0.74, 0.64], [-0.74, 1.24], [-0.94, 1.24], [-1.36, 0.64],
+    ];
+    addPart(root, makeSideExtrude(barPts, 1.74, 0.03), M.accent, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes);
+
+    // Trapezoidal Ford Wildtrak front grille + twin headlamp lenses + front skid plate + rear step bumper
+    addPart(root, new THREE.BoxGeometry(0.14, 0.36, 1.12), M.dark, [2.45, 0.24, 0], [0, 0, -0.08], M.edge, hullMeshes);
+    addPart(root, new THREE.BoxGeometry(0.12, 0.16, 0.30), M.glass, [2.42, 0.36, 0.72], [0, 0.18, 0], null, hullMeshes);
+    addPart(root, new THREE.BoxGeometry(0.12, 0.16, 0.30), M.glass, [2.42, 0.36, -0.72], [0, -0.18, 0], null, hullMeshes);
+    addPart(root, new THREE.BoxGeometry(0.24, 0.18, 1.86), M.dark, [-2.54, -0.14, 0], [0, 0, 0], M.edge, hullMeshes);
+
+    // Wildtrak roof rails + side running-board steps
+    for (const s of [1, -1]) {
+      addPart(root, new THREE.BoxGeometry(1.26, 0.06, 0.07), M.dark, [-0.08, 1.31, s * 0.70], [0, 0, 0], M.edge, hullMeshes);
+      addPart(root, new THREE.BoxGeometry(1.98, 0.07, 0.22), M.dark, [0.04, -0.26, s * 0.98], [0, 0, 0], M.edge, hullMeshes);
+    }
+
+    // 4× detailed Wildtrak 18" wheels (rubber tire + alloy rim + center hub)
+    for (const [x, z] of [[1.63, 0.94], [1.63, -0.94], [-1.55, 0.94], [-1.55, -0.94]]) {
+      const w = makeDetailedWheel(0.45, 0.30, M.dark, M.accent, M.edge, hullMeshes);
+      w.position.set(x, -0.36, z);
+      root.add(w);
+      anim.wheels.push(w);
+    }
+
+  // ── 4. UH-60 BLACK HAWK / MH-60M DAP ───────────────────────────────────────
+  } else if (modelType === 'uh60') {
+    camDist = 11.4;
+    // Authentic sculpted Black Hawk side profile (drooped radome nose -> stepped cockpit -> flat cabin -> tapered tail boom)
+    const cabinPts = [
+      [4.75, -0.22], [4.30, 0.10], [3.55, 0.22], [2.75, 0.94], [1.75, 1.04],
+      [-1.05, 0.96], [-1.95, 0.62], [-2.50, 0.56], [-2.50, -0.12],
+      [-1.65, -0.52], [3.60, -0.54], [4.55, -0.40],
+    ];
+    addPart(root, makeSideExtrude(cabinPts, 1.72, 0.14), M.hull, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes, 22);
+
+    // Stepped panoramic armored cockpit windshield + side glass
+    const glassPts = [
+      [3.52, 0.22], [2.78, 0.90], [2.05, 0.90], [2.05, 0.22],
+    ];
+    addPart(root, makeSideExtrude(glassPts, 1.62, 0.03), M.glass, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes);
+
+    // Slender tapered tail boom (multi-station loft from aft cabin to tail pylon)
+    addLoftedBody(root, [
+      { x: -1.85, y: 0.28, w: 0.54, ht: 0.44, hb: 0.42 },
+      { x: -3.20, y: 0.34, w: 0.36, ht: 0.34, hb: 0.32 },
+      { x: -4.85, y: 0.42, w: 0.25, ht: 0.26, hb: 0.24 },
+      { x: -6.15, y: 0.48, w: 0.19, ht: 0.22, hb: 0.20 },
+    ], M.hull, M.edge, M.rib, hullMeshes, 'round', 12);
+
+    // Twin contoured T700 engine nacelles + IR exhausts + central transmission doghouse
+    for (const s of [1, -1]) {
+      addLoftedBody(root, [
+        { x: 1.55, y: 1.08, w: 0.20, ht: 0.20, hb: 0.18 },
+        { x: 0.65, y: 1.12, w: 0.34, ht: 0.30, hb: 0.26 },
+        { x: -0.75, y: 1.08, w: 0.32, ht: 0.28, hb: 0.24 },
+        { x: -1.45, y: 1.04, w: 0.18, ht: 0.18, hb: 0.16 },
+      ], M.accent, M.edge, null, hullMeshes, 'round', 10);
+      root.children[root.children.length - 1].position.z = s * 0.56;
+    }
+
+    // Swept 20°-canted Black Hawk vertical tail fin + low-mounted tapered horizontal stabilator
+    const tailFin = [
+      [-5.35, 0.42], [-6.25, 2.08], [-6.85, 2.08], [-6.35, 0.38],
+    ];
+    addPart(root, makeSideExtrude(tailFin, 0.16, 0.025), M.accent, [0, 0, 0], [0.22, 0, 0], M.edge, hullMeshes);
+    addSweptWingPair(root, {
+      xRootLe: -5.85, xRootTe: -6.68, zRoot: 0.15, yRoot: 0.36,
+      xTipLe: -6.05, xTipTe: -6.65, zTip: 1.58, yTip: 0.34,
+      tRoot: 0.10, tTip: 0.05,
+    }, M.accent, M.edge, hullMeshes);
+
+    // Kneeling trailing-arm main landing gear struts + tires + tailwheel
+    for (const s of [1, -1]) {
+      addPart(root, new THREE.CylinderGeometry(0.06, 0.06, 0.85, 8), M.dark, [1.75, -0.68, s * 0.96], [s * 0.42, 0, 0.28], null, hullMeshes);
+      const w = makeDetailedWheel(0.32, 0.22, M.dark, M.accent, M.edge, hullMeshes);
+      w.position.set(1.55, -0.92, s * 1.18);
+      root.add(w);
+    }
+    const tw = makeDetailedWheel(0.18, 0.14, M.dark, M.accent, M.edge, hullMeshes);
+    tw.position.set(-5.72, -0.45, 0);
+    root.add(tw);
+
+    // MH-60M DAP ESSS stub wings + quad Hellfire rails
+    if (variantId === 'mh60m_dap') {
+      addSweptWingPair(root, {
+        xRootLe: 1.05, xRootTe: 0.05, zRoot: 0.82, yRoot: 0.22,
+        xTipLe: 0.72, xTipTe: -0.05, zTip: 2.65, yTip: 0.14,
+        tRoot: 0.18, tTip: 0.09,
+      }, M.accent, M.edge, hullMeshes);
+    }
+
+    // 4-blade swept-tip main rotor + canted 4-blade tail rotor
+    const mr = makeRotor(4, 5.2, M.dark, M.dark, 0.22, true);
+    mr.position.set(0.65, 1.62, 0);
     root.add(mr);
     anim.rotors.push({ obj: mr, axis: 'y', speed: 8.5 });
-    const tr = makeRotor(4, 1.2, M.dark, M.dark);
-    tr.position.set(-6.35, 1.55, 0.25);
-    tr.rotation.x = Math.PI / 2;
+    const tr = makeRotor(4, 1.25, M.dark, M.dark, 0.14, false);
+    tr.position.set(-6.45, 1.68, 0.34);
+    tr.rotation.set(Math.PI / 2 - 0.22, 0, 0);
     root.add(tr);
     anim.rotors.push({ obj: tr, axis: 'y', speed: 15 });
+
+  // ── 5. C-17 GLOBEMASTER III ────────────────────────────────────────────────
   } else if (modelType === 'c17') {
     camDist = 17.5;
-    // Widebody fuselage + nose cone + upswept rear ramp
-    addPart(root, new THREE.CylinderGeometry(1.45, 1.45, 10.6, 14), M.hull, [0.2, 0.15, 0], [0, 0, Math.PI / 2], M.edge, hullMeshes);
-    addPart(root, new THREE.ConeGeometry(1.45, 2.4, 14), M.hull, [6.7, 0.05, 0], [0, 0, -Math.PI / 2], M.edge, hullMeshes);
-    addPart(root, new THREE.CylinderGeometry(0.55, 1.42, 3.2, 12), M.hull, [-6.5, 0.45, 0], [0, 0, Math.PI / 2 + 0.14], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.4, 0.65, 1.7), M.glass, [5.4, 0.72, 0], [0, 0, -0.2], null, hullMeshes);
-    // High swept wings + winglets
-    addPart(root, new THREE.BoxGeometry(2.5, 0.28, 13.4), M.accent, [0.3, 1.15, 0], [0, 0, 0], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(0.9, 1.35, 0.12), M.accent, [-0.1, 1.8, 6.7], [0.2, 0, 0], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(0.9, 1.35, 0.12), M.accent, [-0.1, 1.8, -6.7], [-0.2, 0, 0], M.edge, hullMeshes);
-    // 4× PW2040 turbofans
-    for (const z of [-4.6, -2.5, 2.5, 4.6]) {
-      addPart(root, new THREE.CylinderGeometry(0.45, 0.42, 1.9, 12), M.dark, [1.25, 0.52, z], [0, 0, Math.PI / 2], M.edge, hullMeshes);
+    // 13-station widebody lofted fuselage (rounded radome -> stepped flight deck -> upswept beaver-tail cargo ramp)
+    addLoftedBody(root, [
+      { x: 7.95, y: -0.15, w: 0.06, ht: 0.06, hb: 0.06 },
+      { x: 7.45, y: -0.12, w: 0.68, ht: 0.58, hb: 0.56 },
+      { x: 6.45, y: 0.02,  w: 1.24, ht: 1.15, hb: 1.02 },
+      { x: 5.15, y: 0.18,  w: 1.50, ht: 1.48, hb: 1.32, flatBot: 0.6 },
+      { x: 2.20, y: 0.20,  w: 1.54, ht: 1.52, hb: 1.36, flatBot: 0.6 },
+      { x: -1.80, y: 0.20, w: 1.54, ht: 1.52, hb: 1.36, flatBot: 0.6 },
+      { x: -4.25, y: 0.38, w: 1.42, ht: 1.38, hb: 1.05, flatBot: 0.8 },
+      { x: -6.35, y: 0.72, w: 1.05, ht: 0.98, hb: 0.64 },
+      { x: -7.95, y: 1.08, w: 0.42, ht: 0.42, hb: 0.32 },
+    ], M.hull, M.edge, M.rib, hullMeshes, 'round', 18);
+
+    // Cockpit wraparound glass + main landing-gear fuselage cheek sponsons
+    addPart(root, new THREE.BoxGeometry(1.15, 0.56, 1.72), M.glass, [5.85, 0.88, 0], [0, 0, -0.28], M.edge, hullMeshes);
+    for (const s of [1, -1]) {
+      addLoftedBody(root, [
+        { x: 1.8, y: -0.75, w: 0.18, ht: 0.22, hb: 0.20 },
+        { x: 0.6, y: -0.78, w: 0.46, ht: 0.48, hb: 0.42 },
+        { x: -2.2, y: -0.78, w: 0.46, ht: 0.48, hb: 0.42 },
+        { x: -3.4, y: -0.70, w: 0.18, ht: 0.20, hb: 0.18 },
+      ], M.accent, M.edge, null, hullMeshes, 'round', 10);
+      root.children[root.children.length - 1].position.z = s * 1.46;
     }
-    // High T-tail
-    addPart(root, new THREE.BoxGeometry(2.1, 3.8, 0.24), M.accent, [-6.6, 2.6, 0], [0, 0, 0.22], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.5, 0.2, 5.4), M.accent, [-7.2, 4.45, 0], [0, 0, 0], M.edge, hullMeshes);
+
+    // Swept 25° supercritical high wing + tall blended canted winglets (hinged flush at wingtips)
+    addSweptWingPair(root, {
+      xRootLe: 2.35, xRootTe: -0.55, zRoot: 1.25, yRoot: 1.42,
+      xTipLe: -1.15, xTipTe: -2.25, zTip: 7.05, yTip: 1.08,
+      tRoot: 0.38, tTip: 0.14,
+    }, M.accent, M.edge, hullMeshes);
+    const wletPts = [
+      [-1.15, 0.0], [-1.72, 1.32], [-2.28, 1.32], [-2.25, 0.0],
+    ];
+    addPart(root, makeSideExtrude(wletPts, 0.10, 0.015), M.accent, [0, 1.06, 7.05], [0.22, 0, 0], M.edge, hullMeshes);
+    addPart(root, makeSideExtrude(wletPts, 0.10, 0.015), M.accent, [0, 1.06, -7.05], [-0.22, 0, 0], M.edge, hullMeshes);
+
+    // 4× forward-hung PW2040 high-bypass turbofan nacelles on wing pylons
+    for (const [x, z, y] of [[2.15, 2.75, 0.72], [2.15, -2.75, 0.72], [0.95, 4.95, 0.62], [0.95, -4.95, 0.62]]) {
+      addPart(root, new THREE.BoxGeometry(1.35, 0.52, 0.14), M.accent, [x - 0.55, y + 0.42, z], [0, 0, 0.12], M.edge, hullMeshes);
+      addPart(root, new THREE.CylinderGeometry(0.46, 0.40, 1.85, 14), M.dark, [x, y, z], [0, 0, Math.PI / 2], M.edge, hullMeshes);
+    }
+
+    // Tall swept T-tail vertical fin + swept tapered high horizontal tailplane
+    const tFin = [
+      [-5.15, 1.22], [-7.05, 4.78], [-8.45, 4.78], [-7.75, 1.05],
+    ];
+    addPart(root, makeSideExtrude(tFin, 0.24, 0.03), M.accent, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes);
+    addSweptWingPair(root, {
+      xRootLe: -6.85, xRootTe: -8.35, zRoot: 0.12, yRoot: 4.76,
+      xTipLe: -8.15, xTipTe: -8.88, zTip: 3.15, yTip: 4.68,
+      tRoot: 0.20, tTip: 0.08,
+    }, M.accent, M.edge, hullMeshes);
+
+  // ── 6. C-130J SUPER HERCULES / AC-130J GHOSTRIDER ──────────────────────────
   } else if (modelType === 'c130j') {
     camDist = 15.5;
-    addPart(root, new THREE.CylinderGeometry(1.15, 1.15, 9.2, 12), M.hull, [0.4, 0.15, 0], [0, 0, Math.PI / 2], M.edge, hullMeshes);
-    addPart(root, new THREE.ConeGeometry(1.15, 2.1, 12), M.hull, [6.0, 0.02, 0], [0, 0, -Math.PI / 2], M.edge, hullMeshes);
-    addPart(root, new THREE.CylinderGeometry(0.42, 1.12, 2.8, 10), M.hull, [-5.4, 0.42, 0], [0, 0, Math.PI / 2 + 0.16], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.2, 0.58, 1.45), M.glass, [4.8, 0.65, 0], [0, 0, -0.18], null, hullMeshes);
-    // Straight high wing
-    addPart(root, new THREE.BoxGeometry(2.1, 0.24, 12.2), M.accent, [0.8, 1.1, 0], [0, 0, 0], M.edge, hullMeshes);
-    // 4× AE 2100D3 nacelles + 6-blade props
-    for (const z of [-4.1, -2.1, 2.1, 4.1]) {
-      addPart(root, new THREE.CylinderGeometry(0.32, 0.34, 1.9, 10), M.dark, [1.5, 0.95, z], [0, 0, Math.PI / 2], M.edge, hullMeshes);
-      const prop = makeRotor(6, 1.25, M.dark, M.dark);
-      prop.position.set(2.55, 0.95, z);
+    // 12-station circular Hercules fuselage (bulbous nose radome -> stepped flight deck -> upswept rear ramp)
+    addLoftedBody(root, [
+      { x: 7.15, y: -0.08, w: 0.06, ht: 0.06, hb: 0.06 },
+      { x: 6.72, y: -0.06, w: 0.52, ht: 0.46, hb: 0.46 },
+      { x: 5.85, y: 0.06,  w: 0.98, ht: 0.92, hb: 0.84 },
+      { x: 4.75, y: 0.16,  w: 1.18, ht: 1.18, hb: 1.05, flatBot: 0.7 },
+      { x: 1.85, y: 0.18,  w: 1.20, ht: 1.20, hb: 1.08, flatBot: 0.7 },
+      { x: -1.95, y: 0.18, w: 1.20, ht: 1.20, hb: 1.08, flatBot: 0.7 },
+      { x: -4.15, y: 0.36, w: 1.08, ht: 1.04, hb: 0.78 },
+      { x: -5.85, y: 0.62, w: 0.72, ht: 0.72, hb: 0.48 },
+      { x: -7.10, y: 0.86, w: 0.28, ht: 0.32, hb: 0.24 },
+    ], M.hull, M.edge, M.rib, hullMeshes, 'round', 16);
+
+    // Stepped C-130 cockpit greenhouse + main-gear cheek sponsons
+    addPart(root, new THREE.BoxGeometry(1.05, 0.52, 1.48), M.glass, [5.15, 0.78, 0], [0, 0, -0.24], M.edge, hullMeshes);
+    for (const s of [1, -1]) {
+      addPart(root, new THREE.BoxGeometry(3.2, 0.65, 0.46), M.accent, [0.1, -0.58, s * 1.24], [0, 0, 0], M.edge, hullMeshes);
+    }
+
+    // Classic straight-leading-edge, tapered-trailing-edge high Hercules wing
+    addSweptWingPair(root, {
+      xRootLe: 1.85, xRootTe: -0.35, zRoot: 1.05, yRoot: 1.22,
+      xTipLe: 1.35, xTipTe: 0.25, zTip: 6.35, yTip: 1.15,
+      tRoot: 0.30, tTip: 0.11,
+    }, M.accent, M.edge, hullMeshes);
+
+    // 4× streamlined AE 2100D3 nacelles + nose spinners + 6-blade props
+    for (const z of [-4.2, -2.15, 2.15, 4.2]) {
+      addPart(root, new THREE.CylinderGeometry(0.28, 0.34, 2.05, 12), M.dark, [1.55, 1.04, z], [0, 0, Math.PI / 2], M.edge, hullMeshes);
+      addPart(root, new THREE.ConeGeometry(0.24, 0.48, 10), M.accent, [2.78, 1.04, z], [0, 0, -Math.PI / 2], M.edge, hullMeshes);
+      const prop = makeRotor(6, 1.28, M.dark, M.dark, 0.12, false);
+      prop.position.set(2.68, 1.04, z);
       prop.rotation.z = Math.PI / 2;
       root.add(prop);
       anim.props.push({ obj: prop, axis: 'y', speed: 14 });
     }
-    // Tall single vertical tail + horizontal stab
-    addPart(root, new THREE.BoxGeometry(1.8, 3.2, 0.2), M.accent, [-5.7, 2.2, 0], [0, 0, 0.12], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.2, 0.16, 4.6), M.accent, [-5.9, 0.9, 0], [0, 0, 0], M.edge, hullMeshes);
-    // AC-130J side-firing 105mm/30mm gun barrels
+
+    // Iconic tall Hercules vertical tail with dorsal fillet + tapered horizontal tailplane
+    const c130Fin = [
+      [-4.15, 1.02], [-5.25, 1.38], [-5.95, 3.85], [-6.95, 3.85], [-6.90, 0.85],
+    ];
+    addPart(root, makeSideExtrude(c130Fin, 0.20, 0.025), M.accent, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes);
+    addSweptWingPair(root, {
+      xRootLe: -5.45, xRootTe: -6.85, zRoot: 0.35, yRoot: 0.94,
+      xTipLe: -5.85, xTipTe: -6.72, zTip: 2.55, yTip: 0.94,
+      tRoot: 0.16, tTip: 0.07,
+    }, M.accent, M.edge, hullMeshes);
+
     if (variantId === 'ac130j') {
-      addPart(root, new THREE.CylinderGeometry(0.08, 0.08, 1.4, 8), M.dark, [-2.2, -0.25, -1.35], [Math.PI / 2, 0, 0], null, hullMeshes);
+      // Side-firing 105mm M102 howitzer & 30mm GAU-23/A barrels on port flank
+      addPart(root, new THREE.CylinderGeometry(0.08, 0.09, 1.65, 8), M.dark, [-2.2, -0.22, -1.45], [Math.PI / 2, 0, 0], null, hullMeshes);
+      addPart(root, new THREE.CylinderGeometry(0.045, 0.055, 1.25, 8), M.dark, [-0.5, -0.24, -1.35], [Math.PI / 2, 0, 0], null, hullMeshes);
     }
+
+  // ── 7. CH-47 CHINOOK ───────────────────────────────────────────────────────
   } else if (modelType === 'ch47') {
     camDist = 13.5;
-    // Long boxy Chinook fuselage + side fuel sponsons
-    addPart(root, new THREE.BoxGeometry(9.6, 1.75, 2.05), M.hull, [0.3, 0.15, 0], [0, 0, 0], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.5, 1.2, 1.85), M.hull, [5.6, 0.0, 0], [0, 0, -0.18], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.4, 0.72, 1.75), M.glass, [5.0, 0.55, 0], [0, 0, -0.25], null, hullMeshes);
-    // Fuel sponsons
-    addPart(root, new THREE.BoxGeometry(7.2, 0.65, 0.55), M.accent, [0.0, -0.45, 1.25], [0, 0, 0], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(7.2, 0.65, 0.55), M.accent, [0.0, -0.45, -1.25], [0, 0, 0], M.edge, hullMeshes);
-    // Forward & aft rotor pylons + twin T55 pods
-    addPart(root, new THREE.BoxGeometry(1.5, 1.2, 1.1), M.accent, [3.6, 1.45, 0], [0, 0, 0.1], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.9, 1.85, 1.2), M.accent, [-4.1, 1.75, 0], [0, 0, -0.12], M.edge, hullMeshes);
-    addPart(root, new THREE.CylinderGeometry(0.32, 0.34, 2.0, 10), M.dark, [-4.1, 1.15, 1.1], [0, 0, Math.PI / 2], M.edge, hullMeshes);
-    addPart(root, new THREE.CylinderGeometry(0.32, 0.34, 2.0, 10), M.dark, [-4.1, 1.15, -1.1], [0, 0, Math.PI / 2], M.edge, hullMeshes);
+    // Iconic sculpted Chinook tandem fuselage silhouette (rounded nose -> stepped cockpit -> long flat cargo bay -> rear ramp)
+    const chPts = [
+      [6.35, -0.22], [6.15, 0.24], [5.48, 0.84], [4.55, 1.05],
+      [-4.45, 1.05], [-5.35, 0.72], [-5.35, 0.05], [-4.35, -0.58],
+      [5.25, -0.60], [6.15, -0.45],
+    ];
+    addPart(root, makeSideExtrude(chPts, 2.02, 0.16), M.hull, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes, 22);
+
+    // Wraparound curved flight-deck glass
+    const chGlass = [
+      [6.18, 0.12], [5.52, 0.80], [4.75, 0.80], [4.75, 0.12],
+    ];
+    addPart(root, makeSideExtrude(chGlass, 1.88, 0.03), M.glass, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes);
+
+    // Long contoured side fuel/gear sponsons
+    for (const s of [1, -1]) {
+      const spPts = [
+        [4.25, -0.20], [3.65, 0.02], [-3.45, 0.02], [-4.15, -0.26], [-3.95, -0.68], [3.95, -0.68],
+      ];
+      addPart(root, makeSideExtrude(spPts, 0.56, 0.05), M.accent, [0, 0, s * 1.24], [0, 0, 0], M.edge, hullMeshes);
+    }
+
+    // Swept forward & tall aft tandem rotor pylons + twin external T55 turbine pods
+    const fwdPylon = [
+      [4.55, 0.96], [4.05, 2.05], [3.15, 2.05], [2.55, 0.96],
+    ];
+    addPart(root, makeSideExtrude(fwdPylon, 1.05, 0.06), M.accent, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes);
+    const aftPylon = [
+      [-2.75, 0.96], [-3.55, 2.72], [-4.85, 2.72], [-5.25, 0.65],
+    ];
+    addPart(root, makeSideExtrude(aftPylon, 1.18, 0.06), M.accent, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes);
+    for (const s of [1, -1]) {
+      addLoftedBody(root, [
+        { x: -2.85, y: 1.25, w: 0.22, ht: 0.22, hb: 0.20 },
+        { x: -3.55, y: 1.25, w: 0.34, ht: 0.32, hb: 0.30 },
+        { x: -4.85, y: 1.25, w: 0.30, ht: 0.28, hb: 0.26 },
+        { x: -5.45, y: 1.25, w: 0.16, ht: 0.16, hb: 0.16 },
+      ], M.dark, M.edge, null, hullMeshes, 'round', 10);
+      root.children[root.children.length - 1].position.z = s * 1.04;
+    }
+
+    // Quad twin-wheel landing gear
+    for (const [x, z] of [[2.8, 1.28], [2.8, -1.28], [-3.1, 1.18], [-3.1, -1.18]]) {
+      const w = makeDetailedWheel(0.28, 0.24, M.dark, M.accent, M.edge, hullMeshes);
+      w.position.set(x, -0.82, z);
+      root.add(w);
+    }
+
     // Counter-rotating tandem 3-blade rotors
-    const rFwd = makeRotor(3, 4.9, M.dark, M.dark);
+    const rFwd = makeRotor(3, 5.0, M.dark, M.dark, 0.24, false);
     rFwd.position.set(3.6, 2.15, 0);
     root.add(rFwd);
     anim.rotors.push({ obj: rFwd, axis: 'y', speed: 7.5 });
-    const rAft = makeRotor(3, 4.9, M.dark, M.dark);
-    rAft.position.set(-4.1, 2.8, 0);
+    const rAft = makeRotor(3, 5.0, M.dark, M.dark, 0.24, false);
+    rAft.position.set(-4.15, 2.82, 0);
     root.add(rAft);
     anim.rotors.push({ obj: rAft, axis: 'y', speed: -7.5 });
+
+  // ── 8. HMMWV (HUMVEE M1151 SLANTBACK / AVENGER) ────────────────────────────
   } else if (modelType === 'hmmwv') {
     camDist = 7.4;
-    // Lower chassis + wide hood + armored slantback cab
-    addPart(root, new THREE.BoxGeometry(4.4, 0.62, 2.05), M.hull, [0.1, 0.05, 0], [0, 0, 0], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.7, 0.55, 1.95), M.accent, [1.4, 0.55, 0], [0, 0, -0.05], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(2.5, 0.85, 1.92), M.hull, [-0.55, 0.78, 0], [0, 0, 0], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(0.14, 0.52, 1.75), M.glass, [0.7, 0.82, 0], [0, 0, -0.22], null, hullMeshes);
-    // 4 heavy tires
-    for (const [x, z] of [[1.5, 1.05], [1.5, -1.05], [-1.5, 1.05], [-1.5, -1.05]]) {
-      const w = addPart(root, new THREE.CylinderGeometry(0.48, 0.48, 0.34, 16), M.dark, [x, -0.35, z], [Math.PI / 2, 0, 0], M.edge, hullMeshes);
+    const slant = variantId !== 'm1152_cargo';
+    // Authentic Humvee side silhouette (low wide sloped hood + wheel arches + armored cab + 45° slantback)
+    const hmPts = slant
+      ? [
+          [-2.28, -0.14], [-2.28, 0.42], [-1.85, 0.56], [-0.95, 1.22], // Iconic 45° armored slantback!
+          [0.64, 1.22], [0.80, 0.66], [2.22, 0.54], [2.36, 0.30], [2.32, -0.14],
+          [1.96, -0.14], [1.82, 0.24], [1.56, 0.34], [1.26, 0.34], [1.02, 0.22], [0.88, -0.18], // Front arch
+          [-0.95, -0.18], [-1.08, 0.22], [-1.32, 0.34], [-1.62, 0.34], [-1.88, 0.22], [-2.02, -0.14], // Rear arch
+        ]
+      : [
+          [-2.28, -0.14], [-2.28, 0.46], [-0.45, 0.48], [-0.45, 1.22],
+          [0.64, 1.22], [0.80, 0.66], [2.22, 0.54], [2.36, 0.30], [2.32, -0.14],
+          [1.96, -0.14], [1.82, 0.24], [1.56, 0.34], [1.26, 0.34], [1.02, 0.22], [0.88, -0.18],
+          [-0.95, -0.18], [-1.08, 0.22], [-1.32, 0.34], [-1.62, 0.34], [-1.88, 0.22], [-2.02, -0.14],
+        ];
+    addPart(root, makeSideExtrude(hmPts, 2.08, 0.05), M.hull, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes, 20);
+
+    // Armored recessed split windshield + front brush guard + louvered hood grille
+    addPart(root, new THREE.BoxGeometry(0.12, 0.46, 1.72), M.glass, [0.74, 0.90, 0], [0, 0, -0.18], M.edge, hullMeshes);
+    addPart(root, new THREE.BoxGeometry(0.14, 0.42, 1.54), M.dark, [2.42, 0.22, 0], [0, 0, 0], M.edge, hullMeshes);
+
+    // 4× heavy armored beadlock run-flat wheels
+    for (const [x, z] of [[1.44, 1.06], [1.44, -1.06], [-1.48, 1.06], [-1.48, -1.06]]) {
+      const w = makeDetailedWheel(0.49, 0.34, M.dark, M.accent, M.edge, hullMeshes);
+      w.position.set(x, -0.34, z);
+      root.add(w);
       anim.wheels.push(w);
     }
-    // Rotating CROWS / Avenger roof turret
+
+    // Roof turret: CROWS II RWS or M1097 Avenger Stinger dual-pod turret
     if (variantId !== 'm998_base') {
       const tur = new THREE.Group();
-      tur.position.set(-0.25, 1.25, 0);
-      addPart(tur, new THREE.BoxGeometry(0.7, 0.45, 0.65), M.accent, [0, 0.22, 0], [0, 0, 0], M.edge, hullMeshes);
-      const gun = new THREE.Group();
-      gun.position.set(0.25, 0.32, 0);
-      addPart(gun, new THREE.CylinderGeometry(0.05, 0.06, 1.35, 8), M.dark, [0.65, 0, 0], [0, 0, Math.PI / 2], null, hullMeshes);
-      tur.add(gun);
+      tur.position.set(-0.22, 1.24, 0);
+      addPart(tur, new THREE.CylinderGeometry(0.48, 0.54, 0.16, 12), M.dark, [0, 0.08, 0], [0, 0, 0], M.edge, hullMeshes);
+      if (variantId === 'm1097_avenger') {
+        addPart(tur, new THREE.BoxGeometry(1.15, 0.48, 0.54), M.accent, [-0.1, 0.44, 0.65], [0, 0, 0.22], M.edge, hullMeshes);
+        addPart(tur, new THREE.BoxGeometry(1.15, 0.48, 0.54), M.accent, [-0.1, 0.44, -0.65], [0, 0, 0.22], M.edge, hullMeshes);
+        addPart(tur, new THREE.BoxGeometry(0.75, 0.58, 0.62), M.glass, [-0.15, 0.42, 0], [0, 0, 0], M.edge, hullMeshes);
+      } else {
+        addPart(tur, new THREE.BoxGeometry(0.62, 0.42, 0.52), M.accent, [0, 0.34, 0], [0, 0, 0], M.edge, hullMeshes);
+        const gun = new THREE.Group();
+        gun.position.set(0.24, 0.38, 0);
+        addPart(gun, new THREE.CylinderGeometry(0.045, 0.06, 1.45, 8), M.dark, [0.72, 0, 0], [0, 0, Math.PI / 2], null, hullMeshes);
+        tur.add(gun);
+        anim.gun = gun;
+      }
       root.add(tur);
       anim.turret = tur;
-      anim.gun = gun;
     }
+
+  // ── 9. M113 / AMPV (ARMORED MULTI-PURPOSE VEHICLE) ─────────────────────────
   } else if (modelType === 'm113') {
     camDist = 8.4;
-    // Iconic sloped-front aluminum box APC / AMPV
-    addPart(root, new THREE.BoxGeometry(4.6, 1.45, 2.35), M.hull, [-0.1, 0.35, 0], [0, 0, 0], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.1, 1.15, 2.3), M.accent, [2.3, 0.15, 0], [0, 0, -0.38], M.edge, hullMeshes);
-    root.add(makeTrackAssembly(4.8, 0.85, 0.45, 1.15, M.dark, M.edge, hullMeshes));
-    root.add(makeTrackAssembly(4.8, 0.85, 0.45, -1.15, M.dark, M.edge, hullMeshes));
+    // Authentic sloped-glacis beveled aluminum APC / AMPV hull silhouette
+    const m113Pts = [
+      [-2.48, -0.18], [-2.56, 0.96], [-2.18, 1.16], [1.45, 1.16],
+      [2.68, 0.48], [2.78, 0.22], [2.35, -0.22],
+    ];
+    addPart(root, makeSideExtrude(m113Pts, 2.38, 0.06), M.hull, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes, 20);
+    // Front swim trim vane + beveled side ballistic skirts
+    addPart(root, new THREE.BoxGeometry(0.10, 0.42, 2.26), M.accent, [2.75, 0.38, 0], [0, 0, -0.35], M.edge, hullMeshes);
+    for (const s of [1, -1]) {
+      addPart(root, new THREE.BoxGeometry(4.65, 0.46, 0.10), M.accent, [0.05, 0.04, s * 1.32], [0, 0, 0], M.edge, hullMeshes);
+    }
+    // Wrapped sloped continuous tracks with 5 road wheels per side
+    root.add(makeWrappedTrack(2.42, -2.38, -0.78, 0.14, 1.12, 0.44, 5, M.dark, M.accent, M.edge, hullMeshes));
+    root.add(makeWrappedTrack(2.42, -2.38, -0.78, 0.14, -1.12, 0.44, 5, M.dark, M.accent, M.edge, hullMeshes));
+
+    // Commander's armored cupola / CROWS turret
     const tur = new THREE.Group();
-    tur.position.set(0.2, 1.1, 0);
-    addPart(tur, new THREE.CylinderGeometry(0.45, 0.52, 0.45, 10), M.accent, [0, 0.2, 0], [0, 0, 0], M.edge, hullMeshes);
+    tur.position.set(0.28, 1.18, 0);
+    addPart(tur, new THREE.CylinderGeometry(0.46, 0.56, 0.42, 10), M.accent, [0, 0.20, 0], [0, 0, 0], M.edge, hullMeshes);
     const gun = new THREE.Group();
-    gun.position.set(0.3, 0.32, 0);
-    addPart(gun, new THREE.CylinderGeometry(0.04, 0.05, 1.1, 8), M.dark, [0.55, 0, 0], [0, 0, Math.PI / 2], null, hullMeshes);
+    gun.position.set(0.32, 0.32, 0);
+    addPart(gun, new THREE.CylinderGeometry(0.04, 0.055, 1.18, 8), M.dark, [0.58, 0, 0], [0, 0, Math.PI / 2], null, hullMeshes);
     tur.add(gun);
     root.add(tur);
     anim.turret = tur;
     anim.gun = gun;
+
+  // ── 10. STRYKER 8×8 DVH / M-SHORAD ─────────────────────────────────────────
   } else if (modelType === 'stryker') {
     camDist = 10.2;
-    // Double-V hull 8x8 armored carrier
-    addPart(root, new THREE.BoxGeometry(5.8, 1.35, 2.4), M.hull, [-0.1, 0.45, 0], [0, 0, 0], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.3, 1.05, 2.32), M.accent, [3.0, 0.25, 0], [0, 0, -0.42], M.edge, hullMeshes);
-    // 8 wheels (4 per side)
-    for (const x of [2.1, 0.7, -0.8, -2.2]) {
-      for (const z of [1.22, -1.22]) {
-        const w = addPart(root, new THREE.CylinderGeometry(0.54, 0.54, 0.38, 16), M.dark, [x, -0.35, z], [Math.PI / 2, 0, 0], M.edge, hullMeshes);
+    // Authentic faceted angular Stryker Double-V Hull (DVH) side profile with 4 wheel-well arches
+    const strykerPts = [
+      [-3.18, 0.14], [-3.28, 1.08], [-2.85, 1.22], [1.75, 1.22],
+      [3.58, 0.58], [3.68, 0.30], [3.15, -0.06],
+      [2.65, -0.06], [2.46, 0.34], [1.84, 0.34], [1.65, -0.06], // Wheel 1 arch
+      [1.18, -0.06], [0.99, 0.34], [0.37, 0.34], [0.18, -0.06], // Wheel 2 arch
+      [-0.30, -0.06], [-0.49, 0.34], [-1.11, 0.34], [-1.30, -0.06], // Wheel 3 arch
+      [-1.78, -0.06], [-1.97, 0.34], [-2.59, 0.34], [-2.78, -0.06], // Wheel 4 arch
+    ];
+    addPart(root, makeSideExtrude(strykerPts, 2.38, 0.07), M.hull, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes, 20);
+
+    // Sloped upper tumblehome armor cap + driver periscope block
+    const capPts = [
+      [-2.95, 1.02], [1.65, 1.02], [2.65, 0.68], [1.65, 1.24], [-2.75, 1.24],
+    ];
+    addPart(root, makeSideExtrude(capPts, 2.02, 0.04), M.accent, [0, 0.04, 0], [0, 0, 0], M.edge, hullMeshes);
+
+    // 8× heavy armored wheels with central tire-inflation hubs
+    for (const x of [2.15, 0.68, -0.80, -2.28]) {
+      for (const z of [1.18, -1.18]) {
+        const w = makeDetailedWheel(0.54, 0.38, M.dark, M.accent, M.edge, hullMeshes);
+        w.position.set(x, -0.34, z);
+        root.add(w);
         anim.wheels.push(w);
       }
     }
-    // Turret / RIwP M-SHORAD
+
+    // Faceted unmanned turret / RIwP M-SHORAD
     const tur = new THREE.Group();
-    tur.position.set(-0.2, 1.18, 0);
-    addPart(tur, new THREE.BoxGeometry(1.35, 0.65, 1.25), M.accent, [0, 0.32, 0], [0, 0, 0], M.edge, hullMeshes);
+    tur.position.set(-0.25, 1.26, 0);
+    const turPlan = [
+      [0.85, 0.42], [0.45, 0.72], [-0.88, 0.64], [-0.88, -0.64], [0.45, -0.72], [0.85, -0.42],
+    ];
+    addPart(tur, makeTopExtrude(turPlan, 0.62, 0.04), M.accent, [0, 0.31, 0], [0, 0, 0], M.edge, hullMeshes);
     if (variantId === 'mshorad') {
-      // 4x RPS-42 AESA radar panels + Stinger/Hellfire pods
-      addPart(tur, new THREE.BoxGeometry(0.55, 0.42, 0.14), M.glass, [0.45, 0.45, 0.72], [0, 0.3, 0], M.edge, hullMeshes);
-      addPart(tur, new THREE.BoxGeometry(0.55, 0.42, 0.14), M.glass, [0.45, 0.45, -0.72], [0, -0.3, 0], M.edge, hullMeshes);
-      addPart(tur, new THREE.BoxGeometry(1.1, 0.45, 0.42), M.dark, [-0.1, 0.55, 0.92], [0, 0, 0.2], M.edge, hullMeshes);
-      addPart(tur, new THREE.BoxGeometry(1.1, 0.45, 0.42), M.dark, [-0.1, 0.55, -0.92], [0, 0, 0.2], M.edge, hullMeshes);
+      // 4× angled RPS-42 AESA radar faces on hull corners + Stinger & Hellfire pods on RIwP
+      for (const [rx, rz, ry] of [[2.15, 1.15, 0.55], [2.15, -1.15, -0.55], [-2.45, 1.15, 2.55], [-2.45, -1.15, -2.55]]) {
+        addPart(root, new THREE.BoxGeometry(0.46, 0.34, 0.10), M.glass, [rx, 1.12, rz], [0, ry, 0], M.edge, hullMeshes);
+      }
+      addPart(tur, new THREE.BoxGeometry(1.18, 0.44, 0.42), M.dark, [-0.08, 0.52, 0.94], [0, 0, 0.24], M.edge, hullMeshes);
+      addPart(tur, new THREE.BoxGeometry(1.18, 0.44, 0.42), M.dark, [-0.08, 0.52, -0.94], [0, 0, 0.24], M.edge, hullMeshes);
     }
     const gun = new THREE.Group();
-    gun.position.set(0.6, 0.36, 0);
-    addPart(gun, new THREE.CylinderGeometry(0.05, 0.06, 2.1, 8), M.dark, [1.05, 0, 0], [0, 0, Math.PI / 2], null, hullMeshes);
+    gun.position.set(0.75, 0.36, 0);
+    addPart(gun, new THREE.CylinderGeometry(0.048, 0.062, 2.25, 8), M.dark, [1.12, 0, 0], [0, 0, Math.PI / 2], null, hullMeshes);
     tur.add(gun);
     root.add(tur);
     anim.turret = tur;
     anim.gun = gun;
+
+  // ── 11. M2 BRADLEY IFV / M270A2 MLRS ───────────────────────────────────────
   } else if (modelType === 'bradley') {
     camDist = 9.8;
-    // Tall tracked IFV hull + side armor skirts
-    addPart(root, new THREE.BoxGeometry(5.7, 1.35, 2.7), M.hull, [-0.1, 0.38, 0], [0, 0, 0], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.3, 1.05, 2.65), M.accent, [2.95, 0.22, 0], [0, 0, -0.35], M.edge, hullMeshes);
-    root.add(makeTrackAssembly(6.0, 0.95, 0.55, 1.32, M.dark, M.edge, hullMeshes));
-    root.add(makeTrackAssembly(6.0, 0.95, 0.55, -1.32, M.dark, M.edge, hullMeshes));
+    // Authentic high-freeboard Bradley IFV sloped-glacis hull silhouette
+    const bradPts = [
+      [-3.02, -0.14], [-3.12, 0.98], [-2.68, 1.14], [1.65, 1.14],
+      [3.32, 0.58], [3.42, 0.24], [2.88, -0.18],
+    ];
+    addPart(root, makeSideExtrude(bradPts, 2.74, 0.07), M.hull, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes, 20);
+    // Side spaced-armor skirts
+    for (const s of [1, -1]) {
+      addPart(root, new THREE.BoxGeometry(5.85, 0.52, 0.12), M.accent, [0.05, 0.04, s * 1.54], [0, 0, 0], M.edge, hullMeshes);
+    }
+    // Wrapped continuous tracks with 6 road wheels per side
+    root.add(makeWrappedTrack(2.96, -2.92, -0.82, 0.16, 1.32, 0.52, 6, M.dark, M.accent, M.edge, hullMeshes));
+    root.add(makeWrappedTrack(2.96, -2.92, -0.82, 0.16, -1.32, 0.52, 6, M.dark, M.accent, M.edge, hullMeshes));
+
     const tur = new THREE.Group();
-    tur.position.set(-0.2, 1.1, 0);
+    tur.position.set(-0.22, 1.16, 0);
     if (variantId === 'm270a2') {
-      // MLRS 12-rocket pod launcher box
-      addPart(tur, new THREE.BoxGeometry(3.4, 1.35, 2.0), M.accent, [-0.8, 0.72, 0], [0, 0, 0.28], M.edge, hullMeshes);
+      // Armored M270A2 MLRS 12-rocket pod box launcher elevated on turntable
+      const podPts = [
+        [-2.35, 0.12], [-2.35, 1.38], [1.05, 1.38], [1.05, 0.12],
+      ];
+      addPart(tur, makeSideExtrude(podPts, 2.12, 0.05), M.accent, [0, 0.15, 0], [0, 0, 0.26], M.edge, hullMeshes);
     } else {
-      addPart(tur, new THREE.BoxGeometry(1.9, 0.85, 1.65), M.accent, [0, 0.42, 0], [0, 0, 0], M.edge, hullMeshes);
-      // TOW-2B side launcher pod
-      addPart(tur, new THREE.BoxGeometry(1.25, 0.45, 0.5), M.dark, [-0.1, 0.5, -1.05], [0, 0, 0], M.edge, hullMeshes);
+      // Iconic asymmetrical faceted Bradley turret + dual TOW-2B launcher box + CIV sight + 25mm Bushmaster
+      const bTurPlan = [
+        [1.15, 0.52], [0.55, 0.96], [-1.18, 0.88], [-1.18, -0.88], [0.55, -0.96], [1.15, -0.52],
+      ];
+      addPart(tur, makeTopExtrude(bTurPlan, 0.82, 0.05), M.accent, [0, 0.41, 0], [0, 0, 0], M.edge, hullMeshes);
+      addPart(tur, new THREE.BoxGeometry(1.32, 0.48, 0.52), M.dark, [-0.08, 0.52, -1.16], [0, 0, 0.08], M.edge, hullMeshes);
+      addPart(tur, new THREE.CylinderGeometry(0.18, 0.20, 0.34, 10), M.glass, [0.32, 0.94, 0.42], [0, 0, 0], M.edge, hullMeshes);
       const gun = new THREE.Group();
-      gun.position.set(0.9, 0.45, 0);
-      addPart(gun, new THREE.CylinderGeometry(0.055, 0.07, 2.4, 10), M.dark, [1.2, 0, 0], [0, 0, Math.PI / 2], null, hullMeshes);
+      gun.position.set(1.08, 0.44, 0);
+      addPart(gun, new THREE.CylinderGeometry(0.048, 0.072, 2.55, 10), M.dark, [1.28, 0, 0], [0, 0, Math.PI / 2], null, hullMeshes);
       tur.add(gun);
       anim.gun = gun;
     }
     root.add(tur);
     anim.turret = tur;
+
+  // ── 12. M1A2 SEPv3 ABRAMS (+ TROPHY APS) ───────────────────────────────────
   } else if (modelType === 'abrams') {
-    camDist = 11.4;
-    // Low-slung wide MBT hull + heavy composite glacis + side skirts
-    addPart(root, new THREE.BoxGeometry(7.2, 1.05, 3.3), M.hull, [-0.2, 0.18, 0], [0, 0, 0], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.6, 0.75, 3.25), M.accent, [3.65, 0.02, 0], [0, 0, -0.32], M.edge, hullMeshes);
-    root.add(makeTrackAssembly(7.4, 0.92, 0.65, 1.55, M.dark, M.edge, hullMeshes));
-    root.add(makeTrackAssembly(7.4, 0.92, 0.65, -1.55, M.dark, M.edge, hullMeshes));
-    // Wedge turret + bustle rack + 120mm M256 smoothbore cannon
-    const tur = new THREE.Group();
-    tur.position.set(-0.2, 0.78, 0);
-    addPart(tur, new THREE.BoxGeometry(3.7, 0.82, 2.5), M.accent, [-0.35, 0.42, 0], [0, 0, 0], M.edge, hullMeshes);
-    addPart(tur, new THREE.BoxGeometry(1.3, 0.76, 2.1), M.accent, [1.65, 0.38, 0], [0, 0, -0.18], M.edge, hullMeshes);
-    // Trophy APS pods on SEPv3 + Trophy
-    if (variantId === 'm1a2_sepv3_trophy') {
-      addPart(tur, new THREE.BoxGeometry(0.85, 0.55, 0.42), M.glass, [-1.1, 0.52, 1.42], [0, 0, 0], M.edge, hullMeshes);
-      addPart(tur, new THREE.BoxGeometry(0.85, 0.55, 0.42), M.glass, [-1.1, 0.52, -1.42], [0, 0, 0], M.edge, hullMeshes);
+    camDist = 11.6;
+    // Iconic low-slung M1A2 Abrams MBT hull silhouette (razor-sharp 82° composite glacis + raised rear turbine deck!)
+    const abramsHull = [
+      [-3.88, -0.04], [-4.02, 0.72], [-1.65, 0.78], [-1.15, 0.62],
+      [2.15, 0.62], [4.18, 0.24], [4.32, 0.04], [3.55, -0.34], [-3.55, -0.34],
+    ];
+    addPart(root, makeSideExtrude(abramsHull, 3.38, 0.06), M.hull, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes, 20);
+
+    // Heavy 7-panel composite side ballistic skirts
+    for (const s of [1, -1]) {
+      const skirtPts = [
+        [-3.75, -0.20], [-3.75, 0.48], [3.65, 0.42], [3.95, 0.04], [3.55, -0.26],
+      ];
+      addPart(root, makeSideExtrude(skirtPts, 0.16, 0.02), M.accent, [0, 0, s * 1.76], [0, 0, 0], M.edge, hullMeshes);
     }
+
+    // Wrapped continuous tracks with 7 road wheels per side
+    root.add(makeWrappedTrack(3.72, -3.72, -0.82, 0.14, 1.52, 0.62, 7, M.dark, M.accent, M.edge, hullMeshes));
+    root.add(makeWrappedTrack(3.72, -3.72, -0.82, 0.14, -1.52, 0.62, 7, M.dark, M.accent, M.edge, hullMeshes));
+
+    // Unmistakable wedge-shaped faceted Abrams composite turret + rear bustle rack
+    const tur = new THREE.Group();
+    tur.position.set(-0.12, 0.68, 0);
+    const abTurPlan = [
+      [2.15, 0.62], [1.18, 1.38], [-1.75, 1.24], [-2.55, 1.08],
+      [-2.55, -1.08], [-1.75, -1.24], [1.18, -1.38], [2.15, -0.62],
+    ];
+    addPart(tur, makeTopExtrude(abTurPlan, 0.78, 0.05), M.accent, [0, 0.39, 0], [0, 0, 0], M.edge, hullMeshes);
+    // Rear bustle storage rack + commander CITV thermal sight + low-profile CROWS
+    addPart(tur, new THREE.BoxGeometry(0.68, 0.44, 2.02), M.dark, [-2.85, 0.48, 0], [0, 0, 0], M.edge, hullMeshes);
+    addPart(tur, new THREE.CylinderGeometry(0.22, 0.24, 0.36, 10), M.glass, [0.65, 0.94, -0.58], [0, 0, 0], M.edge, hullMeshes);
+    addPart(tur, new THREE.BoxGeometry(0.55, 0.34, 0.46), M.dark, [0.35, 0.94, 0.56], [0, 0, 0], M.edge, hullMeshes);
+
+    // Trophy APS radar panels + twin countermeasure launchers on M1A2 SEPv3 + Trophy
+    if (variantId === 'm1a2_sepv3_trophy') {
+      for (const s of [1, -1]) {
+        addPart(tur, new THREE.BoxGeometry(0.92, 0.54, 0.44), M.glass, [-1.05, 0.50, s * 1.48], [0, s * 0.12, 0], M.edge, hullMeshes);
+      }
+    }
+
+    // Stepped 120mm M256 smoothbore cannon + concentric bore evacuator + gun mantlet
     const gun = new THREE.Group();
-    gun.position.set(1.9, 0.44, 0);
-    addPart(gun, new THREE.CylinderGeometry(0.085, 0.105, 5.1, 12), M.dark, [2.55, 0, 0], [0, 0, Math.PI / 2], null, hullMeshes);
-    // Bore evacuator
-    addPart(gun, new THREE.CylinderGeometry(0.16, 0.16, 0.75, 12), M.accent, [2.1, 0, 0], [0, 0, Math.PI / 2], null, hullMeshes);
+    gun.position.set(1.98, 0.40, 0);
+    addPart(gun, new THREE.BoxGeometry(0.55, 0.44, 0.62), M.dark, [0.15, 0, 0], [0, 0, 0], M.edge, hullMeshes);
+    addPart(gun, new THREE.CylinderGeometry(0.082, 0.112, 5.25, 14), M.dark, [2.65, 0, 0], [0, 0, Math.PI / 2], M.edge, hullMeshes);
+    addPart(gun, new THREE.CylinderGeometry(0.165, 0.165, 0.78, 14), M.accent, [2.15, 0, 0], [0, 0, Math.PI / 2], M.edge, hullMeshes);
     tur.add(gun);
     root.add(tur);
     anim.turret = tur;
     anim.gun = gun;
-  } else if (modelType === 'typhoon') {
-    camDist = 11.4;
-    // Sleek supersonic fuselage + pointed Captor/ECRS radome + spine
-    addPart(root, new THREE.CylinderGeometry(0.55, 0.68, 7.6, 12), M.hull, [-0.1, 0.02, 0], [0, 0, Math.PI / 2], M.edge, hullMeshes);
-    addPart(root, new THREE.ConeGeometry(0.55, 2.35, 12), M.hull, [4.85, 0.0, 0], [0, 0, -Math.PI / 2], M.edge, hullMeshes);
-    // Signature rectangular chin intake underneath forward fuselage
-    addPart(root, new THREE.BoxGeometry(2.5, 0.46, 1.05), M.dark, [1.55, -0.52, 0], [0, 0, 0.04], M.edge, hullMeshes);
-    // Bubble canopy (extended for Typhoon T3 twin-seat)
-    const canopyLen = variantId === 'twin_seat' ? 2.85 : 1.95;
-    const canopyX = variantId === 'twin_seat' ? 1.95 : 2.5;
-    addPart(root, new THREE.BoxGeometry(canopyLen, 0.56, 0.76), M.glass, [canopyX, 0.62, 0], [0, 0, -0.08], null, hullMeshes);
-    // Compound delta wing (extruded 2D planform rotated flat into XZ)
-    const dShape = new THREE.Shape();
-    dShape.moveTo(1.5, 0.55);
-    dShape.lineTo(-2.2, 4.15);
-    dShape.lineTo(-3.45, 4.15);
-    dShape.lineTo(-3.65, 0.65);
-    dShape.closePath();
-    const wingGeo = new THREE.ExtrudeGeometry(dShape, { depth: 0.14, bevelEnabled: false });
-    wingGeo.rotateX(Math.PI / 2);
-    addPart(root, wingGeo, M.accent, [0, 0.02, 0], [0, 0, 0], M.edge, hullMeshes);
-    const dShapeL = new THREE.Shape();
-    dShapeL.moveTo(1.5, -0.55);
-    dShapeL.lineTo(-2.2, -4.15);
-    dShapeL.lineTo(-3.45, -4.15);
-    dShapeL.lineTo(-3.65, -0.65);
-    dShapeL.closePath();
-    const wingGeoL = new THREE.ExtrudeGeometry(dShapeL, { depth: 0.14, bevelEnabled: false });
-    wingGeoL.rotateX(Math.PI / 2);
-    addPart(root, wingGeoL, M.accent, [0, 0.02, 0], [0, 0, 0], M.edge, hullMeshes);
-    // Wingtip Praetorian DASS ESM/ECM pods
-    addPart(root, new THREE.CylinderGeometry(0.11, 0.11, 2.2, 8), M.dark, [-2.6, 0.0, 4.15], [0, 0, Math.PI / 2], M.edge, hullMeshes);
-    addPart(root, new THREE.CylinderGeometry(0.11, 0.11, 2.2, 8), M.dark, [-2.6, 0.0, -4.15], [0, 0, Math.PI / 2], M.edge, hullMeshes);
-    // Forward active foreplanes (canards)
-    addPart(root, new THREE.BoxGeometry(0.85, 0.08, 1.15), M.accent, [3.15, 0.14, 1.0], [0, -0.35, 0.08], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(0.85, 0.08, 1.15), M.accent, [3.15, 0.14, -1.0], [0, 0.35, 0.08], M.edge, hullMeshes);
-    // Single tall swept vertical fin
-    addPart(root, new THREE.BoxGeometry(1.75, 2.35, 0.14), M.accent, [-3.15, 1.38, 0], [0, 0, 0.34], M.edge, hullMeshes);
-    // Twin EJ200 exhaust nozzles
-    addPart(root, new THREE.CylinderGeometry(0.32, 0.27, 0.95, 12), M.dark, [-4.2, -0.02, 0.38], [0, 0, Math.PI / 2], M.edge, hullMeshes);
-    addPart(root, new THREE.CylinderGeometry(0.32, 0.27, 0.95, 12), M.dark, [-4.2, -0.02, -0.38], [0, 0, Math.PI / 2], M.edge, hullMeshes);
-  } else if (modelType === 'f35') {
-    camDist = 11.4;
-    const isC = variantId === 'f35c';
-    const isB = variantId === 'f35b';
-    const span = isC ? 4.85 : 3.95;
-    // Stealth chined fuselage + faceted APG-81 radome + twin DSI cheek intakes
-    addPart(root, new THREE.BoxGeometry(7.2, 0.96, 1.85), M.hull, [-0.15, 0.02, 0], [0, 0, 0], M.edge, hullMeshes);
-    addPart(root, new THREE.ConeGeometry(0.72, 2.55, 6), M.hull, [4.7, -0.02, 0], [0, 0, -Math.PI / 2], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(2.4, 0.62, 0.56), M.accent, [1.55, -0.08, 1.1], [0, -0.14, 0], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(2.4, 0.62, 0.56), M.accent, [1.55, -0.08, -1.1], [0, 0.14, 0], M.edge, hullMeshes);
-    // Frameless bubble canopy + chin EOTS prism
-    addPart(root, new THREE.BoxGeometry(2.1, 0.56, 0.88), M.glass, [2.75, 0.62, 0], [0, 0, -0.08], null, hullMeshes);
-    addPart(root, new THREE.OctahedronGeometry(0.22, 0), M.glass, [3.95, -0.46, 0], [0, 0, 0], null, hullMeshes);
-    // F-35B STOVL dorsal LiftFan hatch door behind cockpit
-    if (isB) {
-      addPart(root, new THREE.BoxGeometry(1.45, 0.18, 1.15), M.dark, [0.95, 0.6, 0], [0, 0, 0.25], M.edge, hullMeshes);
-    }
-    // Trapezoidal stealth diamond wings (extra wide for F-35C)
-    const makeTrapezoidWing = (sign) => {
-      const s = new THREE.Shape();
-      s.moveTo(1.25, sign * 0.85);
-      s.lineTo(-0.55, sign * span);
-      s.lineTo(-1.85, sign * span);
-      s.lineTo(-2.35, sign * 0.85);
-      s.closePath();
-      const g = new THREE.ExtrudeGeometry(s, { depth: 0.14, bevelEnabled: false });
-      g.rotateX(Math.PI / 2);
-      addPart(root, g, M.accent, [0, 0.04, 0], [0, 0, 0], M.edge, hullMeshes);
-    };
-    makeTrapezoidWing(1);
-    makeTrapezoidWing(-1);
-    // Horizontal stealth stabilators
-    addPart(root, new THREE.BoxGeometry(1.15, 0.1, 1.85), M.accent, [-3.35, 0.05, 1.6], [0, -0.35, 0], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.15, 0.1, 1.85), M.accent, [-3.35, 0.05, -1.6], [0, 0.35, 0], M.edge, hullMeshes);
-    // Twin outward-canted stealth vertical tails (±26°)
-    addPart(root, new THREE.BoxGeometry(1.45, 1.85, 0.12), M.accent, [-3.15, 1.05, 1.05], [0.42, 0, 0.32], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.45, 1.85, 0.12), M.accent, [-3.15, 1.05, -1.05], [-0.42, 0, 0.32], M.edge, hullMeshes);
-    // Single massive F135 serrated exhaust nozzle (3BSM slightly canted on F-35B)
-    addPart(root, new THREE.CylinderGeometry(0.46, 0.52, 1.05, 14), M.dark, [-4.15, 0.0, 0], [0, 0, isB ? Math.PI / 2 - 0.18 : Math.PI / 2], M.edge, hullMeshes);
-  } else if (modelType === 'ranger') {
-    camDist = 7.4;
-    // Lower ladder-frame chassis + front/rear bumpers
-    addPart(root, new THREE.BoxGeometry(4.95, 0.56, 1.88), M.hull, [-0.05, -0.02, 0], [0, 0, 0], M.edge, hullMeshes);
-    // Sculpted engine hood + grille
-    addPart(root, new THREE.BoxGeometry(1.45, 0.44, 1.82), M.hull, [1.62, 0.44, 0], [0, 0, -0.06], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(0.16, 0.48, 1.56), M.dark, [2.38, 0.25, 0], [0, 0, 0], M.edge, hullMeshes);
-    // Double-cab passenger greenhouse + windshield + roof rails
-    addPart(root, new THREE.BoxGeometry(1.65, 0.78, 1.72), M.hull, [0.12, 0.85, 0], [0, 0, 0], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(0.14, 0.62, 1.58), M.glass, [0.96, 0.84, 0], [0, 0, -0.36], null, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.42, 0.46, 1.76), M.glass, [0.08, 0.86, 0], [0, 0, 0], null, hullMeshes);
-    // Wildtrak roof rails
-    addPart(root, new THREE.BoxGeometry(1.45, 0.08, 0.08), M.dark, [0.08, 1.3, 0.72], [0, 0, 0], null, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.45, 0.08, 0.08), M.dark, [0.08, 1.3, -0.72], [0, 0, 0], null, hullMeshes);
-    // Rear open load tub walls + Wildtrak aerodynamic sports bar sailplane
-    addPart(root, new THREE.BoxGeometry(1.75, 0.52, 0.14), M.hull, [-1.62, 0.5, 0.86], [0, 0, 0], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(1.75, 0.52, 0.14), M.hull, [-1.62, 0.5, -0.86], [0, 0, 0], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(0.14, 0.52, 1.84), M.hull, [-2.44, 0.5, 0], [0, 0, 0], M.edge, hullMeshes);
-    addPart(root, new THREE.BoxGeometry(0.42, 0.68, 1.72), M.accent, [-0.88, 0.88, 0], [0, 0, 0.25], M.edge, hullMeshes);
-    // 4× Wildtrak 18" wheels & off-road tires
-    for (const [x, z] of [[1.58, 0.96], [1.58, -0.96], [-1.52, 0.96], [-1.52, -0.96]]) {
-      const w = addPart(root, new THREE.CylinderGeometry(0.45, 0.45, 0.3, 18), M.dark, [x, -0.38, z], [Math.PI / 2, 0, 0], M.edge, hullMeshes);
-      anim.wheels.push(w);
-    }
   }
 
   return { root, hullMeshes, materials: M, anim, camDist };

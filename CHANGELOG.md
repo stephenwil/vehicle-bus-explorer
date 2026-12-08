@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.1.0 — 2026-12-08
+- **Sculptural 3D Vehicle Silhouettes across all 12 platforms** (`js/scene/model_builder.js` & `js/scene/viewport.js`):
+  - Replaced blocky cylinder/box primitives with multi-station lofted fuselages + blueprint bulkhead station ribs (`addLoftedBody`), beveled side/top silhouettes with wheel-arch cutouts (`makeSideExtrude` / `makeTopExtrude`), swept airfoil-section 3D wings (`addSweptWingPair`), sloped-front wrapped continuous tank tracks (`makeWrappedTrack`), and detailed alloy-rim wheels (`makeDetailedWheel`).
+  - Distinct real-world profiles for Eurofighter Typhoon (ogive radome, chin splitter intake, compound delta, canards, DASS pods), F-35 Lightning II (sharp hexagonal stealth chines, DSI intakes, canted twin tails, EOTS prism, F-35B open LiftFan hatch), Ford Ranger Wildtrak (wheel arches, raked cab, swept sports bar, running boards), UH-60 Black Hawk, C-17 Globemaster III (beaver-tail cargo ramp, cheek sponsons, swept high wing + blended winglets, T-tail), C-130J Super Hercules, CH-47 Chinook, HMMWV M1151 slantback, M113/AMPV, Stryker 8×8 DVH, M2 Bradley, and M1A2 SEPv3 Abrams (82° glacis, faceted wedge turret, 7-wheel wrapped tracks).
+
 ## v2.0.0 — 2026-12-08
 - **Ported Eurofighter Typhoon, F-35 Lightning II, and Ford Ranger Wildtrak (PX2/PX3)** into Vehicle Bus Explorer as pluggable Vehicle Packs (`js/vehicles/companion_packs.js`), expanding the common viewer to **12 vehicle families (44 hot-swappable variants)** and **10 wire-level protocols** while leaving the original standalone repos completely untouched.
 - **4 new wire-level protocol engines** in `js/core/bus_protocols.js`, `js/core/sim_engine.js`, `js/ui/decoder_view.js`, and `js/ui/wire_scope.js`:

@@ -63,7 +63,12 @@ try {
   await page.waitForTimeout(600);
   await page.screenshot({ path: path.join(outDir, 'qa_ranger.png') });
 
-  // 6. Verify all 12 vehicles load without console errors
+  // 6. C-17 Globemaster III — lofted widebody, swept high wing & T-tail
+  await page.goto(`http://127.0.0.1:${port}/?vehicle=c17`, { waitUntil: 'networkidle' });
+  await page.waitForTimeout(750);
+  await page.screenshot({ path: path.join(outDir, 'qa_c17.png') });
+
+  // 7. Verify all 12 vehicles load without console errors
   const allVehicles = ['uh60', 'c17', 'c130j', 'ch47', 'typhoon', 'f35', 'hmmwv', 'm113', 'stryker', 'bradley', 'abrams', 'ranger'];
   for (const vid of allVehicles) {
     await page.selectOption('#selVehicle', vid);
