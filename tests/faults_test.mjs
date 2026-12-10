@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { test, summary } from './harness.mjs';
 import { BusSimEngine } from '../js/core/sim_engine.js';
 import { buildFaultCatalog } from '../js/core/fault_catalog.js';
+import { computeWarnings } from '../js/core/warnings.js';
 import { getVehiclePack } from '../js/vehicles/index.js';
 
 console.log('Running fault toolkit tests...\n');
@@ -218,6 +219,73 @@ test('R9: gateway-forwarded copies count towards the target bus load and timelin
   const gwCount = sim.log.filter(e => e.isGateway && e.busId === target).length;
   const seqs = sim.log.filter(e => e.isGateway && e.busId === target).map(e => e.msgId + e.ts);
   assert.equal(new Set(seqs).size, gwCount, 'no forwarded copy is transmitted twice');
+});
+
+// ── final review: BC power loss / load shedding, legacy ids on vehicles without the protocol ──
+test('UH-60 power_off:mc silences the flight bus, AFCS takes over, power back returns control to MC', () => {
+  const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('uh60'), 'uh60m');
+  const bus = sim.busState.get('b1553_flt');
+  for (let i = 0; i < 4; i++) sim.tick(0.05);
+  const t0 = sim.simTime, mark = sim.frameSeq;
+  sim.toggleFault('power_off:mc', true);
+  assert.ok(bus.bcFail, 'BC failure started');
+  assert.equal(bus.activeBc, null);
+  assert.ok(sim.log.some(e => e.isSystem && /BC FAILED.*powered off/.test(e.summary)), 'log names the reason');
+  const before = bus.txCount;
+  sim.tick(0.03);
+  assert.equal(bus.txCount, before, 'bus silent while no BC is in control');
+  for (let i = 0; i < 10; i++) sim.tick(0.05);
+  assert.equal(bus.activeBc, 'afcs');
+  assert.ok(bus.txCount > before);
+  const fresh = sim.log.filter(e => e.seq > mark && !e.isSystem && e.busId === 'b1553_flt');
+  const first = fresh.map(e => e.ts).sort((a, b) => a - b)[0];
+  assert.ok(first - t0 >= 3 * 0.0125 - 1e-9, `first transaction ${(first - t0) * 1e3} ms after power loss`);
+  assert.ok(!fresh.some(e => e.ok && e.src === 'mc'), 'no ok frames sourced by the powered-off MC');
+  sim.toggleFault('power_off:mc', false);
+  assert.equal(bus.activeBc, 'mc'); assert.equal(bus.bcFail, null);
+});
+test('Typhoon power_off:fcc: FCS bus silent, then backup BC takes over; restoring power returns control', () => {
+  const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('typhoon'), 'tranche3a');
+  const bus = sim.busState.get('b1553_fcs');
+  sim.toggleFault('power_off:fcc', true);
+  assert.ok(bus.bcFail && !bus.bcFail.tookOver);
+  const before = bus.txCount;
+  sim.tick(0.03);
+  assert.equal(bus.txCount, before);
+  for (let i = 0; i < 10; i++) sim.tick(0.05);
+  assert.equal(bus.activeBc, bus.backupBc);
+  assert.ok(bus.txCount > before);
+  sim.toggleFault('power_off:fcc', false);
+  assert.equal(bus.activeBc, 'fcc'); assert.equal(bus.bcFail, null);
+});
+test('Typhoon gen_fail sheds the Attack Computer: EFAbus BC fails, no backup, bus stays silent until the APU restores it', () => {
+  const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('typhoon'), 'tranche3a');
+  const bus = sim.busState.get('efa_atk');
+  assert.equal(bus.bcNode, 'ac'); assert.ok(!bus.backupBc);
+  for (let i = 0; i < 4; i++) sim.tick(0.05);
+  sim.toggleFault('gen_fail', true);
+  assert.ok(bus.bcFail, 'shedding the BC starts a BC failure');
+  assert.ok(sim.log.some(e => e.isSystem && /BC FAILED.*shed/.test(e.summary)), 'log says shed');
+  const before = bus.txCount;
+  for (let i = 0; i < 20; i++) sim.tick(0.05);
+  assert.equal(bus.txCount, before, 'bus stays silent');
+  assert.equal(bus.activeBc, null);
+  assert.ok(computeWarnings(sim).some(w => w.level === 'WARNING' && w.text === `${bus.name} BC SILENT`), 'C/W panel shows BC SILENT');
+  sim.setControl('apuOn', true);
+  for (let i = 0; i < 6; i++) sim.tick(0.05);
+  assert.equal(bus.bcFail, null, 'APU un-sheds the BC');
+  assert.equal(bus.activeBc, 'ac');
+  assert.ok(bus.txCount > before);
+});
+test('legacy fault id on a vehicle without that protocol is a no-op', () => {
+  const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('ranger'));
+  assert.equal(sim.toggleFault('cut_1553_a', true), false);
+  assert.equal(sim.toggleFault('fiber_cut', true), false);
+  assert.equal(sim.activeFaults.size, 0, 'HUD fault count stays 0');
+  assert.equal(sim.toggleFault('can_short', true), true, 'its own protocol still works');
+  assert.equal(sim.toggleFault('gen_fail', true), true);
+  assert.equal(sim.toggleFault('babbler', true), true);
+  assert.equal(sim.toggleFault('gwm_fail', true), true);
 });
 
 summary();

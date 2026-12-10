@@ -4,11 +4,13 @@
 
 import { BUS_META } from '../core/bus_protocols.js';
 import { frameToTrace } from '../core/wire_trace.js';
+import { busCondition } from '../core/warnings.js';
 
 const MONO = 'ui-monospace, monospace';
 const view = { zoom: 1, pan: 0 };   // shared time window for scope and logic analyser
-export function scopeZoom(f) { view.zoom = Math.min(64, Math.max(1, view.zoom * f)); if (view.zoom === 1) view.pan = 0; }
-export function scopePan(d) { view.pan += d; }
+const clampPan = () => { view.pan = Math.min(Math.max(0, view.pan), view.zoom - 1); };   // never pan past either end
+export function scopeZoom(f) { view.zoom = Math.min(64, Math.max(1, view.zoom * f)); clampPan(); }
+export function scopePan(d) { view.pan += d; clampPan(); }
 
 export function renderWireAndTiming(busListEl, timelineCanvas, scopeCanvas, logicCanvas, powerEl, sim, selectedBusId, onSelectBus, onSelectFrame) {
   if (!sim.config) return;
@@ -54,6 +56,14 @@ export function renderWireAndTiming(busListEl, timelineCanvas, scopeCanvas, logi
     } else if (bs.protocol === 'ARINC818') {
       if (bs.fiberCut) { statusText = 'FIBER DARK'; statusCls = 'err'; }
       else statusText = `${bs.rateGbps || 3.19} Gbps OPTICAL`;
+    }
+    // Bus Controller state first, worded as on the caution / warning panel
+    const cond = busCondition(bs);
+    if (cond.silent) { statusText = `BC SILENT · ${statusText}`; statusCls = 'err'; }
+    else if (cond.backupBc) {
+      const b = sim.nodeState.get(bs.activeBc);
+      statusText = `BACKUP BC ${b?.short || b?.name || bs.activeBc} · ${statusText}`;
+      if (statusCls !== 'err') statusCls = 'warn';
     }
 
     const slots = hist.slice(-26).map(h => {

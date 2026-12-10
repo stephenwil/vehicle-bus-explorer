@@ -281,10 +281,13 @@ try {
     return {
       paused: sim.paused, silent: !!bs.bcFail && !bs.bcFail.tookOver, empty: t.current.length === 0,
       wire: document.querySelector('#pane-wire').classList.contains('on'), selectedBus: sim.selectedFrame?.busId,
+      card: document.querySelector('.bus-row[data-bus="b1553_flt"] .st')?.textContent || '',
+      cardErr: !!document.querySelector('.bus-row[data-bus="b1553_flt"] .st.err'),
     };
   });
-  if (!(silentEvidence.paused && silentEvidence.silent && silentEvidence.empty && silentEvidence.wire && silentEvidence.selectedBus === 'b1553_flt')) {
-    throw new Error('UH-60 takeover silent-frame step did not show an empty flight-bus frame on the Wire tab: ' + JSON.stringify(silentEvidence));
+  if (!(silentEvidence.paused && silentEvidence.silent && silentEvidence.empty && silentEvidence.wire && silentEvidence.selectedBus === 'b1553_flt'
+    && silentEvidence.card.includes('BC SILENT') && silentEvidence.cardErr)) {
+    throw new Error('UH-60 takeover silent-frame step did not show an empty flight-bus frame and a BC SILENT bus card on the Wire tab: ' + JSON.stringify(silentEvidence));
   }
   await page.screenshot({ path: path.join(outDir, 'qa_uh60_bc_silent.png') });
   await page.click('#btnScenNext');   // step 3: resume, backup BC takes over

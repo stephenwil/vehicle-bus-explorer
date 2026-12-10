@@ -152,4 +152,16 @@ test('stepOneFrame advances to just past the next due time and logs a new frame'
   assert.ok(sim.log.length > n0);
 });
 
+test('event messages never run periodically on can_arb, tdma or periodic schedulers (only when enqueued)', () => {
+  const msgs = [{ id: 'p', periodMs: 10, canId: 0x100 }, { id: 'ev', periodMs: 10, canId: 0x080, isEvent: true }];
+  for (const protocol of ['CAN11', 'AS5643', 'ARINC429']) {
+    const s = createBusScheduler({ id: 'x', protocol }, msgs, { wireUs: () => 200 });
+    const out = s.collect(0, 0.1);
+    assert.ok(out.some(o => o.msg.id === 'p'), `${protocol}: periodic message runs`);
+    assert.ok(!out.some(o => o.msg.id === 'ev'), `${protocol}: event message stays quiet`);
+    s.enqueue(msgs[1], { policy: 'immediate', count: 1 });
+    assert.ok(s.collect(0.1, 0.2).some(o => o.msg.id === 'ev'), `${protocol}: enqueued copy goes out`);
+  }
+});
+
 summary();

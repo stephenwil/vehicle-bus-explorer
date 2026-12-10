@@ -70,6 +70,7 @@ class BusScheduler {
 
   _firstRelease(m, i) {
     const p = periodOf(m) * 1000;
+    if (m.isEvent) return Infinity;   // event messages only go out when enqueued
     return this.kind === 'periodic' ? (i * 17000) % p : 0;
   }
 
@@ -96,10 +97,11 @@ class BusScheduler {
 
   _planTdma() {
     let off = 0;
-    this.tdmaPlan = this.messages.map((m, i) => {
-      const o = off;
+    this.tdmaPlan = [];
+    this.messages.forEach((m, i) => {
+      if (m.isEvent) return;   // event messages are not in the TDMA plan
+      this.tdmaPlan.push({ i, offsetUs: off, every: Math.max(1, Math.round(periodOf(m) * 1000 / TIMING.TDMA_FRAME_US)) });
       off += this.wire[i] + TIMING.TDMA_GAP_US;
-      return { i, offsetUs: o, every: Math.max(1, Math.round(periodOf(m) * 1000 / TIMING.TDMA_FRAME_US)) };
     });
   }
 
@@ -182,6 +184,7 @@ class BusScheduler {
 
   _buildPeriodic(untilUs) {
     this.messages.forEach((m, i) => {
+      if (m.isEvent) return;
       const p = periodOf(m) * 1000;
       while (this.rel[i] < untilUs) { this._push(i, this.rel[i]); this.rel[i] += p; }
     });
@@ -194,6 +197,7 @@ class BusScheduler {
       if (!this.queue.length) now = Math.max(now, Math.min(...this.rel));
       if (now >= untilUs) break;
       this.messages.forEach((m, i) => {
+        if (m.isEvent) return;
         const p = periodOf(m) * 1000;
         while (this.rel[i] <= now) {
           if (this.queue.some(q => q.i === i)) this.overruns++;   // previous instance never got the bus: overwritten

@@ -105,7 +105,12 @@ export function buildFaultCatalog(config) {
 // Is this id something toggleFault may accept for this configuration?
 export function isValidFaultId(id, config, catalog) {
   const { kind, target } = parseFaultId(id);
-  if (target === null) return true;   // legacy / pack id: always accepted, as before
+  if (target === null) {
+    // a pack's own ids (gwm_fail, babbler, gen_fail, ...) stay valid; a legacy bus id is only valid when the
+    // vehicle has a bus of its protocol (cut_1553_a on a CAN-only vehicle is a no-op)
+    if (!LEGACY[id] || catalog.some(f => f.id === id)) return true;
+    return LEGACY[id].some(([, protos]) => (config.buses || []).some(b => protos.includes(b.protocol)));
+  }
   if (kind === 'power_off') return (config.nodes || []).some(n => n.id === target);
   return catalog.some(f => f.id === id);
 }

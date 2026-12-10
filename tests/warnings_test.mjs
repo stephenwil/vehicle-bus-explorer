@@ -129,4 +129,20 @@ test('overrun tracking resets when the vehicle reloads', () => {
   assert.ok(!computeWarnings(sim).some(x => /FRAME OVERRUN/.test(x.text)));
 });
 
+test('opening the panel late does not raise a false FRAME OVERRUN advisory for old overruns', () => {
+  const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('uh60'), 'uh60m');
+  const bus = sim.config.buses.find(b => b.protocol === '1553B');
+  const m = sim.config.messages.find(x => x.bus === bus.id);
+  run(sim, 2);
+  sim.queueAperiodic(bus.id, m.id, { policy: 'immediate', count: 400 });
+  let n = -1;
+  for (let i = 0; i < 200; i++) { run(sim, 5); const k = sim.getBusTiming(bus.id).overruns; if (k === n) break; n = k; }
+  run(sim, 30);
+  assert.ok(sim.getBusTiming(bus.id).overruns >= 1);
+  assert.ok(!computeWarnings(sim).some(x => /FRAME OVERRUN/.test(x.text)), 'first look sees no new overruns');
+  sim.queueAperiodic(bus.id, m.id, { policy: 'immediate', count: 400 });
+  sim.tick(0.05);
+  assert.ok(computeWarnings(sim).some(x => x.text === `${bus.name} FRAME OVERRUN`), 'a fresh overrun still shows');
+});
+
 summary();

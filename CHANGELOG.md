@@ -1,6 +1,14 @@
 # Changelog
 
 ## v2.3.0 — 2026-12-10
+- **Per-bus schedulers with exact µs timing** (`js/core/bus_scheduler.js`): 1553-family buses run a BC minor/major frame table (80 Hz minor, 10 Hz major), CAN arbitrates by identifier with queueing latency, AS5643 runs a TDMA plan; logs and the scope show true µs times while packet animation stays slowed for visibility.
+- **Aperiodic queue and frame overruns**: event messages go out only when enqueued (immediate or spare-time policy); an overfull minor frame is logged as an overrun and pushes the next frame late.
+- **Bus load meters and frame timeline** on the Wire tab (last/peak load, overrun and spare-queue counts, clickable per-frame transactions), plus a **scope and logic analyser** with zoom and pan built from bit-level wire traces; the Bus Log's **Scope** button opens any logged frame on the scope.
+- **Decoder** shows 1553 mode codes, RT→RT transfers, status-word bits, broadcast, RT no-response and retries, and CAN error frames.
+- **Grouped fault toolkit**: per-bus faults (cut A/B, missing terminator, noise, BC failure, CAN short/terminator) and per-node faults (no response, stub open, gateway failure, power off), with backup BC takeover after 3 missed minor frames; powering off or load-shedding a bus's BC now silences that bus and starts the same takeover, and power back returns control. Legacy fault ids keep working and are a no-op on vehicles without that protocol.
+- **Multi-page crew displays and a caution/warning panel** (DATA LOST, STALE, bus FAILED / ON BACKUP, BC SILENT / BACKUP BC, FRAME OVERRUN, LOAD SHED); the Wire tab bus cards show the same BC SILENT / BACKUP BC state.
+- **Stick / drive pad** feeding flight-control or drive inputs onto the buses.
+- **Scenario player** with per-step focus (nodes and buses), camera, frame selection, waitFor conditions and evidence prompts, plus a headless scenario runner used by the tests.
 - Added four guided bus-architecture and fault/timing scenarios each for the Typhoon and UH-60, including per-bus focus, RT-to-RT scope selections, bus load/overrun evidence, BC takeover, and no-response retries.
 - Added illustrative 1553-family broadcast mode-code 17 sync traffic at 10 Hz, explicit RT_BC / BC_RT / RT_RT transfers, and event-only 32-word maintenance dumps for the Typhoon and UH-60.
 - Added a WARNING while a bus controller is silent and a BACKUP BC CAUTION after takeover; documented the instruments and the 80 Hz minor / 10 Hz major schedule.

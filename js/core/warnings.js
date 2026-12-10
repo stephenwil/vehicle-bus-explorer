@@ -52,7 +52,8 @@ function overrunsGrew(sim, busId, overruns) {
     memo = { config: sim.config, buses: new Map() };
     overrunMemo.set(sim, memo);
   }
-  const rec = memo.buses.get(busId) || { count: 0, grewAt: -Infinity };
+  // first sight of a bus: overruns that happened before anyone looked are not news
+  const rec = memo.buses.get(busId) || { count: overruns, grewAt: -Infinity };
   if (overruns > rec.count) rec.grewAt = sim.simTime;
   rec.count = overruns;
   memo.buses.set(busId, rec);

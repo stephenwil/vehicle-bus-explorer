@@ -123,7 +123,8 @@ export class BusSimEngine {
         noiseFrames: 0,
         bcNode: FAMILY_1553.includes(b.protocol) ? busControllerOf(b, this.config.nodes) : null,
         activeBc: FAMILY_1553.includes(b.protocol) ? busControllerOf(b, this.config.nodes) : null,
-        bcFail: null,         // { atSec, takeoverSec, pending, tookOver } while bc_fail:<bus> is active
+        bcFail: null,         // { atSec, takeoverSec, pending, tookOver, reason } while the primary BC is down
+        bcFaultForced: false, // bc_fail:<bus> (or a legacy id mapping to it) is active
         txCount: 0,
         errCount: 0,
         utilPct: 0,
@@ -305,11 +306,7 @@ export class BusSimEngine {
       if (bs.termAOk && !bs.termOpen) bs.termFrames = 0;
       if (!bs.noise) bs.noiseFrames = 0;
       if (wasShort.get(bs.id) && !bs.shortCanH) { bs.tec = 0; bs.rec = 0; bs.canMode = 'ERROR-ACTIVE'; }
-      // the primary BC is lost if its BC function fails, or if its stub is open (an RT only talks when commanded)
-      const bcStub = !!bs.bcNode && !!this.nodeState.get(bs.bcNode)?.stubOpen;
-      const bcDown = bcFailBuses.has(bs.id) || bcStub;
-      if (bcDown && !bs.bcFail) this._startBcFailure(bs, bcStub && !bcFailBuses.has(bs.id));
-      else if (!bcDown && bs.bcFail) { bs.bcFail = null; bs.activeBc = bs.bcNode; }
+      bs.bcFaultForced = bcFailBuses.has(bs.id);
     }
 
     if (this.activeFaults.has('gwm_fail')) {
@@ -325,7 +322,7 @@ export class BusSimEngine {
         if (ns.layer >= 2 && ns.sheddable !== false) ns.shed = true;
       }
     }
-    this._checkBcLiveness();
+    this._checkBcLiveness();   // after power, shedding and stubs are known: start / end primary BC failures
   }
 
   _bcAlive(id) {
@@ -333,12 +330,39 @@ export class BusSimEngine {
     return !!n && n.powered && !n.shed && !n.isolated && !n.stubOpen;
   }
 
-  // While the primary BC is down: a backup in control that dies leaves the bus silent; a backup that
-  // comes (back) to life takes control after the usual BC_TAKEOVER_MINORS missed minor frames.
+  // Why the bus's primary BC is not commanding, or null if it is. Its BC function failed, its stub is open
+  // (an RT only talks when commanded), its computer is powered off or load-shed, or it was isolated.
+  _primaryBcDownReason(bs) {
+    if (!bs.bcNode) return null;
+    if (bs.bcFaultForced) return 'fault';
+    const n = this.nodeState.get(bs.bcNode);
+    if (!n) return null;
+    if (n.stubOpen) return 'stub';
+    if (!n.powered) return 'powered off';
+    if (n.shed) return 'shed';
+    if (n.isolated) return 'isolated';
+    return null;
+  }
+
+  // Start a BC failure when the primary BC goes down, end it (control returns to the primary) when it comes
+  // back. While it is down: a backup in control that dies leaves the bus silent; a backup that comes (back)
+  // to life takes control after the usual BC_TAKEOVER_MINORS missed minor frames.
   _checkBcLiveness(atSec = this.simTime) {
     for (const bs of this.busState.values()) {
+      const reason = this._primaryBcDownReason(bs);
+      if (reason && !bs.bcFail) { this._startBcFailure(bs, reason, atSec); continue; }
+      if (!reason && bs.bcFail) {
+        const was = bs.bcFail.reason;
+        bs.bcFail = null; bs.activeBc = bs.bcNode;
+        if (was !== 'fault') {   // a cleared bc_fail is already logged by its fault line
+          const n = this.nodeState.get(bs.bcNode);
+          this._pushSystemLog('BC', `${n?.short || n?.name || bs.bcNode} back in control of ${bs.name}.`, false, atSec);
+        }
+        continue;
+      }
       const f = bs.bcFail;
       if (!f) continue;
+      f.reason = reason;
       const alive = this._bcAlive(bs.backupBc);
       if (f.tookOver && !alive) {
         const n = this.nodeState.get(bs.backupBc);
@@ -357,12 +381,18 @@ export class BusSimEngine {
   }
 
   // BC stops: the bus misses the next BC_TAKEOVER_MINORS minor frames, then a backup BC may take over.
-  _startBcFailure(bs, byStub = false) {
-    bs.bcFail = { atSec: this.simTime, takeoverSec: this._takeoverSecFrom(this.simTime), pending: true, tookOver: false };
+  _startBcFailure(bs, reason = 'fault', atSec = this.simTime) {
+    bs.bcFail = { atSec, takeoverSec: this._takeoverSecFrom(atSec), pending: true, tookOver: false, reason };
     bs.activeBc = null;
     const n = this.nodeState.get(bs.bcNode);
-    const why = byStub ? `${n?.short || n?.name || bs.bcNode} stub open, its commands never reach the bus` : 'no Bus Controller is issuing commands';
-    this._pushSystemLog('BC FAIL', `BC FAILED: ${bs.name} silent (${why}).`, true);
+    const nm = n?.short || n?.name || bs.bcNode;
+    const why = {
+      stub: `${nm} stub open, its commands never reach the bus`,
+      'powered off': `BC ${nm} powered off`,
+      shed: `BC ${nm} shed by load shedding`,
+      isolated: `BC ${nm} isolated`,
+    }[reason] || 'no Bus Controller is issuing commands';
+    this._pushSystemLog('BC FAIL', `BC FAILED: ${bs.name} silent (${why}).`, true, atSec);
   }
 
   _bcTakeover(bs, tsSec) {
