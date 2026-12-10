@@ -186,7 +186,7 @@ try {
     let t0 = null;
     sim.config.scenarios.push({ id: 'smoke_player', name: 'Smoke player', summary: 's', steps: [
       { title: 'Focus and scope', text: 'Look at the trace.', evidence: 'Look at the scope trace of the selected frame.', tab: 'display',
-        focus: { buses: [bus.id] }, camera: 'top', select: { busId: bus.id }, scope: true,
+        focus: { buses: [bus.id], nodes: bus.nodes }, camera: 'top', select: { busId: bus.id }, scope: true,
         action: (s) => { t0 = s.simTime; }, waitFor: (s) => s.simTime > t0 + 0.8, waitText: 'Waiting for 0.8 s of bus time' },
       { title: 'Done', text: 'End.' },
     ] });
@@ -215,6 +215,32 @@ try {
       && [...v.busGroups.values()].every(g => { let ok = true; g.traverse(o => { if (o.material && ![0.72, 0.35].includes(o.material.opacity)) ok = false; }); return ok; });
   });
   if (!restored) throw new Error('viewport.focus(null) did not restore original opacities');
+
+  // 8d. viewport.focus uses literal lists: node-only dims every unlisted bus, bus-only dims every unlisted node
+  const fr = await page.evaluate(() => {
+    const v = window.__vbe.viewport;
+    const busOp = (id) => { const ops = []; v.busGroups.get(id).traverse(o => { if (o.material) ops.push(o.material.opacity); }); return ops; };
+    const allBuses = () => Object.fromEntries([...v.busGroups.keys()].map(id => [id, busOp(id)]));
+    const nodeOps = () => Object.fromEntries([...v.nodeMeshes].map(([id, i]) => [id, i.mat.opacity]));
+    const cfg = window.__vbe.sim.config;
+    const hub = cfg.buses[0].nodes[0], keepBus = cfg.buses[0].id;
+    v.focus({ nodes: [hub] });
+    const nodeOnly = { nodes: nodeOps(), buses: allBuses(), hub };
+    v.focus({ buses: [keepBus] });
+    const busOnly = { nodes: nodeOps(), buses: allBuses(), keepBus };
+    v.focus(null);
+    const restored = { nodes: nodeOps(), buses: allBuses() };
+    return { nodeOnly, busOnly, restored };
+  });
+  const allTubes = (m, f) => Object.values(m).every(arr => arr.every(f));
+  if (!(allTubes(fr.nodeOnly.buses, o => o === 0.1))) throw new Error('node-only focus must dim every bus to 0.1');
+  if (!Object.entries(fr.nodeOnly.nodes).every(([id, o]) => o === (id === fr.nodeOnly.hub ? 1 : 0.15))) throw new Error('node-only focus node opacities wrong');
+  if (!Object.values(fr.busOnly.nodes).every(o => o === 0.15)) throw new Error('bus-only focus must dim every node to 0.15');
+  for (const [id, ops] of Object.entries(fr.busOnly.buses)) {
+    const lit = id === fr.busOnly.keepBus;
+    if (!ops.every(o => lit ? o !== 0.1 : o === 0.1)) throw new Error(`bus-only focus: bus ${id} opacities ${ops}`);
+  }
+  if (!Object.values(fr.restored.nodes).every(o => o === 1) || !allTubes(fr.restored.buses, o => o !== 0.1 && o !== 0.15)) throw new Error('focus(null) did not restore nodes and buses');
 
   // 9. Decoder additions: 1553 mode code (MC17 broadcast sync) and CAN error frame
   await page.goto(`http://127.0.0.1:${port}/?vehicle=uh60`, { waitUntil: 'networkidle' });

@@ -31,6 +31,7 @@ let logFilterErr = false;
 let activeScenario = null;
 let scenarioStepIdx = 0;
 let stepSelectDone = true;   // false while the step's `select` still has to find a frame
+let stepTab = null;          // tab the step left active; `select` stops retrying once the user moves elsewhere
 
 // ── 3D Viewport ──────────────────────────────────────────────────────────────
 const viewport = new BusViewport3D($('glCanvas'), $('labelLayer'), (nodeId) => {
@@ -517,6 +518,7 @@ function applyScenarioStep() {
   if (step.camera) viewport.setCameraPreset(step.camera);
   stepSelectDone = !step.select;
   if (step.tab) showTab(step.tab);
+  stepTab = activeTab;
   pollScenario();
   renderFaults();
   renderControls();
@@ -541,10 +543,12 @@ function pollScenario() {
   wt.hidden = !waiting;
   if (waiting) wt.textContent = step.waitText || 'Waiting for the simulation…';
   if (waiting || stepSelectDone) return;
+  if (activeTab !== stepTab) { stepSelectDone = true; return; }   // the user moved on: never yank them back
   const frame = resolveSelect(sim, step.select);
   if (!frame) return;
   stepSelectDone = true;
   sim.selectedFrame = frame;
+  resetDecoderFlip();
   if (step.scope) {
     selectedBusId = frame.busId;
     showTab('wire');   // same path as the Bus Log Scope button

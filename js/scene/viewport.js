@@ -107,7 +107,6 @@ export class BusViewport3D {
     this.busCurves.clear();
     this.labelLayer.innerHTML = '';
     this.selectedNodeId = null;
-    this._config = config;
     this._focus = null;   // new meshes start unfocused, so a vehicle switch never inherits a dimmed state
 
     // 1. Build 3D vehicle shell
@@ -277,24 +276,15 @@ export class BusViewport3D {
 
   /**
    * Dim everything outside `{ nodes, buses }` (node boxes to 0.15, bus groups to 0.1); `null` restores the
-   * original opacities. A listed bus keeps its member nodes lit and a listed node keeps the buses that touch
-   * it, so `{ buses: ['a'] }` or `{ nodes: ['x'] }` alone still reads as a coherent highlight.
+   * original opacities. Literal lists: nodes are judged only against `nodes`, buses only against `buses`
+   * (an omitted list dims every node or bus respectively).
    */
   focus(spec) {
-    const cfg = this._config;
     const has = (a) => Array.isArray(a) && a.length > 0;
-    const active = !!spec && (has(spec.nodes) || has(spec.buses)) && !!cfg;
+    const active = !!spec && (has(spec.nodes) || has(spec.buses));
     this._focus = active ? { nodes: [...(spec.nodes || [])], buses: [...(spec.buses || [])] } : null;
-    const litNodes = new Set();
-    const litBuses = new Set();
-    if (active) {
-      for (const id of this._focus.nodes) litNodes.add(id);
-      for (const id of this._focus.buses) litBuses.add(id);
-      for (const b of cfg.buses) {
-        if (litBuses.has(b.id)) b.nodes.forEach(n => litNodes.add(n));
-        else if (b.nodes.some(n => this._focus.nodes.includes(n))) litBuses.add(b.id);
-      }
-    }
+    const litNodes = new Set(this._focus?.nodes);
+    const litBuses = new Set(this._focus?.buses);
     for (const [id, info] of this.nodeMeshes.entries()) {
       const dim = active && !litNodes.has(id);
       info.mat.transparent = dim;
