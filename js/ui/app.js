@@ -175,6 +175,64 @@ document.querySelectorAll('#tabs button').forEach(b => {
 });
 
 // ── Controls Pane ────────────────────────────────────────────────────────────
+// ── Stick / Drive Pad (2-D control feeding the same setControl path as the sliders) ──
+function padSpec() {
+  const air = sim.config.pack.domain === 'air';
+  const [xk, yk] = air ? ['roll', 'pitch'] : ['steer', 'throttle'];
+  const defs = sim.config.pack.controls;
+  const xd = defs.find(d => d.key === xk), yd = defs.find(d => d.key === yk);
+  return xd && yd ? { air, xk, yk, xd, yd } : null;
+}
+function padHtml() {
+  const sp = padSpec();
+  if (!sp) return '';
+  const label = sp.air ? `Cyclic stick: roll (x) and pitch (y). Arrow keys step 2, Space recentres.`
+    : `Drive pad: steering (x) and throttle (y). Arrow keys step 2.`;
+  return `<div class="card"><h3>${sp.air ? 'Stick' : 'Drive Pad'}</h3>
+    <div id="stickPad" tabindex="0" role="application" aria-label="${label}" title="${label}"><i class="pad-h"></i><i class="pad-v"></i><b id="stickDot"></b></div>
+    <p class="note" id="stickRead"></p></div>`;
+}
+function syncPad() {
+  const sp = padSpec(), dot = $('stickDot');
+  if (!sp || !dot) return;
+  const x = sim.plant[sp.xk] ?? 0, y = sim.plant[sp.yk] ?? 0;
+  dot.style.left = ((x - sp.xd.min) / (sp.xd.max - sp.xd.min) * 100) + '%';
+  dot.style.top = ((1 - (y - sp.yd.min) / (sp.yd.max - sp.yd.min)) * 100) + '%';
+  $('stickRead').textContent = `${sp.xk} ${Math.round(x)}${sp.xd.unit || ''} · ${sp.yk} ${Math.round(y)}${sp.yd.unit || ''}`;
+}
+function setPadAxis(key, v) {
+  const d = sim.config.pack.controls.find(c => c.key === key);
+  v = Math.min(d.max, Math.max(d.min, Math.round(v)));
+  sim.setControl(key, v);
+  const inp = $('pane-controls').querySelector(`input[data-ckey="${key}"]`);
+  if (inp) inp.value = v;
+  const out = $('out-' + key);
+  if (out) out.textContent = `${v}${d.unit || ''}`;
+}
+function wirePad() {
+  const sp = padSpec(), pad = $('stickPad');
+  if (!sp || !pad) return;
+  const fromPointer = (e) => {
+    const r = pad.getBoundingClientRect();
+    const fx = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+    const fy = Math.min(1, Math.max(0, (e.clientY - r.top) / r.height));
+    setPadAxis(sp.xk, sp.xd.min + fx * (sp.xd.max - sp.xd.min));
+    setPadAxis(sp.yk, sp.yd.min + (1 - fy) * (sp.yd.max - sp.yd.min));
+    syncPad();
+  };
+  pad.onpointerdown = (e) => { pad.setPointerCapture(e.pointerId); pad.focus(); fromPointer(e); };
+  pad.onpointermove = (e) => { if (pad.hasPointerCapture(e.pointerId)) fromPointer(e); };
+  pad.onkeydown = (e) => {
+    const step = { ArrowLeft: [sp.xk, -2], ArrowRight: [sp.xk, 2], ArrowUp: [sp.yk, 2], ArrowDown: [sp.yk, -2] }[e.key];
+    if (step) setPadAxis(step[0], (sim.plant[step[0]] ?? 0) + step[1]);
+    else if (e.key === ' ' && sp.air) { setPadAxis(sp.xk, 0); setPadAxis(sp.yk, 0); }
+    else return;
+    e.preventDefault();
+    syncPad();
+  };
+  syncPad();
+}
+
 function renderControls() {
   const c = sim.config;
   const provBadges = Object.values(PROV_META).map(p => `<span class="pill" style="color:${p.css};border-color:${p.css}" title="${p.long}">${p.label}</span>`).join('');
@@ -190,6 +248,7 @@ function renderControls() {
       <div class="delta-box">${c.variant.deltaNote}</div>
       <div class="dl-row">${c.pack.datalinks.map(d => `<span class="dl-chip">${d}</span>`).join('')}</div>
     </div>
+    ${padHtml()}
     <div class="card">
       <h3>Live Vehicle Controls (Feeds Layer 1–3 Buses)</h3>
       <div class="ctrl-list">
@@ -223,11 +282,13 @@ function renderControls() {
       const k = inp.dataset.ckey;
       const v = Number(inp.value);
       sim.setControl(k, v);
+      syncPad();
       const cDef = sim.config.pack.controls.find(x => x.key === k);
       const out = $('out-' + k);
       if (out) out.textContent = `${v}${cDef?.unit || ''}`;
     };
   });
+  wirePad();
   $('pane-controls').querySelectorAll('button[data-tkey]').forEach(btn => {
     btn.onclick = () => {
       const k = btn.dataset.tkey;

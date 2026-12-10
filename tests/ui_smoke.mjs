@@ -141,6 +141,42 @@ try {
     await page.screenshot({ path: path.join(outDir, shot) });
   }
 
+  // 8b. Stick pad: real pointer drag to top-right feeds the plant and the FLT attitude display
+  await page.goto(`http://127.0.0.1:${port}/?vehicle=uh60`, { waitUntil: 'networkidle' });
+  await page.waitForTimeout(500);
+  await page.click('#mfdPages button[data-page="FLT"]');
+  await page.waitForTimeout(300);
+  const mfdBefore = await page.evaluate(() => document.getElementById('mfdCanvas').toDataURL());
+  await page.click('#tabs button[data-tab="controls"]');
+  await page.waitForTimeout(200);
+  const pb = await page.locator('#stickPad').boundingBox();
+  if (!pb) throw new Error('#stickPad has no box');
+  await page.mouse.move(pb.x + pb.width / 2, pb.y + pb.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(pb.x + pb.width - 2, pb.y + 2, { steps: 6 });
+  await page.mouse.up();
+  const pl = await page.evaluate(() => ({ roll: window.__vbe.sim.plant.roll, pitch: window.__vbe.sim.plant.pitch }));
+  if (!(pl.roll > 20 && pl.pitch > 10)) throw new Error('stick pad drag did not set roll/pitch: ' + JSON.stringify(pl));
+  const sliderRoll = await page.$eval('input[data-ckey="roll"]', i => Number(i.value));
+  if (Math.abs(sliderRoll - pl.roll) > 1) throw new Error('roll slider did not follow pad: ' + sliderRoll);
+  await page.click('#tabs button[data-tab="display"]');
+  await page.waitForTimeout(1000);
+  const mfdAfter = await page.evaluate(() => document.getElementById('mfdCanvas').toDataURL());
+  if (mfdAfter === mfdBefore) throw new Error('FLT attitude display did not change after pad drag');
+  await page.click('#tabs button[data-tab="controls"]');
+  await page.focus('#stickPad');
+  await page.keyboard.press('Space');
+  const rc = await page.evaluate(() => window.__vbe.sim.plant.roll);
+  if (rc !== 0) throw new Error('Space did not recentre air pad, roll=' + rc);
+  await page.goto(`http://127.0.0.1:${port}/?vehicle=hmmwv`, { waitUntil: 'networkidle' });
+  await page.waitForTimeout(400);
+  await page.click('#tabs button[data-tab="controls"]');
+  await page.focus('#stickPad');
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowUp');
+  const gp = await page.evaluate(() => ({ s: window.__vbe.sim.plant.steer, t: window.__vbe.sim.plant.throttle }));
+  if (!(gp.s === 2 && gp.t > 0)) throw new Error('ground pad keys: ' + JSON.stringify(gp));
+
   // 9. Decoder additions: 1553 mode code (MC17 broadcast sync) and CAN error frame
   await page.goto(`http://127.0.0.1:${port}/?vehicle=uh60`, { waitUntil: 'networkidle' });
   await page.waitForTimeout(600);

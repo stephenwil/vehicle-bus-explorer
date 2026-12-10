@@ -141,6 +141,12 @@ aside {
 .ctrl-list { display: flex; flex-direction: column; gap: 7px; }
 .ctrl-range { display: grid; grid-template-columns: 155px 1fr 54px; align-items: center; gap: 8px; font-size: 11.5px; }
 .ctrl-range input { width: 100%; accent-color: var(--accent); }
+#stickPad { position: relative; width: 100%; max-width: 260px; aspect-ratio: 1; margin: 4px auto; background: #0b1220; border: 1px solid #334155; border-radius: 8px; touch-action: none; cursor: crosshair; outline: none; }
+#stickPad:focus-visible { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56,189,248,.35); }
+#stickPad .pad-h, #stickPad .pad-v { position: absolute; background: #334155; }
+#stickPad .pad-h { left: 0; right: 0; top: 50%; height: 1px; }
+#stickPad .pad-v { top: 0; bottom: 0; left: 50%; width: 1px; }
+#stickDot { position: absolute; width: 16px; height: 16px; margin: -8px 0 0 -8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent); pointer-events: none; }
 .ctrl-range output { font: 700 11.5px var(--mono); text-align: right; color: #7dd3fc; }
 .ctrl-tog { text-align: left; display: flex; justify-content: space-between; padding: 6px 10px; }
 
