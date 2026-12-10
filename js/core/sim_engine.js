@@ -617,7 +617,7 @@ export class BusSimEngine {
         }
         corruptError = true; canErrType = 'BIT';
         errReason = `CAN-H short (TEC=${bs.tec} ${bs.canMode})`;
-      } else if (!bs.termAOk && (this.frameSeq % 3 === 0)) {
+      } else if (!bs.termAOk && ((bs.termFrames = (bs.termFrames || 0) + 1) % 3 === 0)) {
         bs.tec = Math.min(144, bs.tec + 8);
         corruptError = true; canErrType = 'CRC';
         errReason = `Missing 120Ω terminator reflection (CRC error, TEC=${bs.tec})`;
@@ -680,7 +680,7 @@ export class BusSimEngine {
     this._recordLog(entry, bs, spawnVisuals);
 
     if (canErrType) {
-      const errDecoded = encodeCanErrorFrame({ errorType: canErrType, passive: bs.canMode === 'ERROR-PASSIVE', bitrate: bs.bitrate || 500_000 });
+      const errDecoded = encodeCanErrorFrame({ errorType: canErrType, passive: bs.tec >= 128 || bs.canMode === 'BUS-OFF', bitrate: bs.bitrate || 500_000 });
       this._recordLog({
         seq: ++this.frameSeq, ts: tsSec, busId: bs.id, protocol: bs.protocol, busChannel: bs.activeChannel,
         msgId: `${msg.id}_ERR`, msgName: `Error frame (${canErrType})`, src: msg.src, dst: ['ALL'],

@@ -294,7 +294,7 @@ export function encode1553({
   // Mode codes >= 16 carry one data word; the command's WC field holds the mode code itself.
   const data = isMode ? (mc >= 16 ? dataWords.slice(0, 1) : []) : dataWords;
   const wc = data.length;
-  if (xfer === 'MODE') tr = (mc === 17 || mc === 20 || mc === 21) ? 0 : 1;
+  if (isMode) tr = (mc === 17 || mc === 20 || mc === 21) ? 0 : 1;
   else if (xfer === 'BC_RT' || xfer === 'RT_RT' || xfer === 'BCAST') tr = 0;
   else if (xfer === 'RT_BC') tr = 1;
   const wcField = isMode ? (mc & 31) : (wc & 31);

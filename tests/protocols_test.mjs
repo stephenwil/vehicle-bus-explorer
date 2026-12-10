@@ -42,5 +42,29 @@ test('CAN-H short logs CAN error frames alongside the corrupted frames', () => {
   sim.toggleFault('can_short', true); for (let i = 0; i < 20; i++) sim.tick(0.05);
   assert.ok(sim.log.some(e => e.isCanError && e.decoded.errorType === 'BIT'));
 });
+test('1553 word order per transfer type', () => {
+  const t = f => f.words.map(w => w.type).join(',');
+  assert.equal(t(encode1553({ xfer: 'BC_RT', rt: 4, sa: 2, dataWords: [1, 2] })), 'CMD,DATA,DATA,STS');
+  assert.equal(t(encode1553({ xfer: 'RT_BC', rt: 4, sa: 2, dataWords: [1, 2] })), 'CMD,STS,DATA,DATA');
+  assert.equal(t(encode1553({ xfer: 'RT_RT', rt: 4, sa: 2, rt2: 7, sa2: 3, dataWords: [1, 2] })), 'CMD,CMD,STS,DATA,DATA,STS');
+});
+test('1553 mode-code command words: T/R, SA, WC and RT', () => {
+  const b = encode1553({ xfer: 'BCAST', mc: 1 }).cmdWord;
+  assert.equal(b >> 11, 31); assert.equal((b >> 10) & 1, 1); assert.ok([0, 31].includes((b >> 5) & 31)); assert.equal(b & 31, 1);
+  const m = encode1553({ xfer: 'MODE', rt: 3, mc: 2 }).cmdWord;
+  assert.equal(m >> 11, 3); assert.equal((m >> 10) & 1, 1); assert.equal(m & 31, 2);
+  assert.equal((encode1553({ xfer: 'BCAST', mc: 17, dataWords: [1] }).cmdWord >> 10) & 1, 0);
+});
+test('can_term corrupts exactly 1 in 3 data frames on a CAN bus', () => {
+  const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('hmmwv'));
+  sim.toggleFault('can_term', true); for (let i = 0; i < 60; i++) sim.tick(0.05);
+  const arr = sim.log.filter(e => !e.isCanError && e.busId === 'can_j1939').reverse();
+  const first = arr.findIndex(e => !e.ok);
+  const run = arr.slice(first - 2); // the fault cycle starts two good frames before the first corrupted one
+  assert.ok(run.length >= 30);
+  run.forEach((e, i) => assert.equal(!e.ok, i % 3 === 2, `frame ${i}`));
+  const checked = 1;
+  assert.ok(checked > 0);
+});
 
 summary();
