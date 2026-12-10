@@ -55,4 +55,77 @@ test('engine: UH-60 1553 log timestamps sit on the 12.5 ms minor-frame grid plus
   assert.ok(sim.busState.get(e.busId).scheduler.stats().frameIdx > 0);
 });
 
+test('spare-time aperiodic burst spreads over frames without overrun', () => {
+  const s = createBusScheduler({ id: 'x', protocol: '1553B' }, [{ id: 'p', periodMs: 12.5 }], { wireUs: () => 300 });
+  s.enqueue({ id: 'dump' }, { policy: 'spare', count: 60 });
+  s.collect(0, 0.2);
+  assert.equal(s.stats().overruns, 0);
+  assert.ok(s.stats().peakLoadPct > 80);
+});
+test('immediate burst overruns the minor frame and delays the next one', () => {
+  const s = createBusScheduler({ id: 'x', protocol: '1553B' }, [{ id: 'p', periodMs: 12.5 }], { wireUs: () => 700 });
+  s.enqueue({ id: 'dump' }, { policy: 'immediate', count: 20 });
+  const out = s.collect(0, 0.05);
+  assert.ok(s.stats().overruns >= 1);
+  const p = out.filter(o => o.msg.id === 'p').map(o => o.tsSec);
+  assert.ok(p[1] - p[0] > 0.0125);
+});
+test('sustained overload keeps advancing and counting (Review Focus 4)', () => {
+  const s = createBusScheduler({ id: 'x', protocol: '1553B' }, [{ id: 'p', periodMs: 12.5 }], { wireUs: () => 900 });
+  for (let i = 0; i < 40; i++) { s.enqueue({ id: 'd' }, { policy: 'immediate', count: 15 }); s.collect(i * 0.0125, (i + 1) * 0.0125); }
+  assert.ok(s.stats().overruns >= 30);
+  assert.ok(s.stats().frameIdx >= 30);
+});
+test('bus with every source off reports 0% load and no NaN (Review Focus 3)', () => {
+  const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('uh60'), 'uh60m');
+  const bus = sim.config.buses.find(b => b.protocol === 'ARINC429');
+  for (const n of sim.config.nodes) sim.toggleFault(`power_off:${n.id}`, true);
+  for (let i = 0; i < 10; i++) sim.tick(0.05);
+  const t = sim.getBusTiming(bus.id);
+  assert.equal(t.lastLoadPct, 0); assert.ok(!Number.isNaN(t.peakLoadPct));
+});
+test('switching vehicle resets schedulers, queues and faults (Review Focus 2)', () => {
+  const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('typhoon'), 'tranche3a');
+  const b = sim.config.buses[0].id;
+  sim.queueAperiodic(b, sim.config.messages.find(m => m.bus === b).id, { policy: 'immediate', count: 50 });
+  sim.toggleFault('cut_1553_a', true);
+  sim.loadVehicle(getVehiclePack('uh60'), 'uh60m');
+  assert.equal(sim.activeFaults.size, 0);
+  for (const id of sim.busState.keys()) { const t = sim.getBusTiming(id); assert.equal(t.overruns, 0); assert.equal(t.spareQueued, 0); }
+});
+test('immediate enqueue after a look-ahead still lands in the next unstarted frame', () => {
+  const s = createBusScheduler({ id: 'x', protocol: '1553B' }, [{ id: 'p', periodMs: 12.5 }], { wireUs: () => 100 });
+  s.collect(0, 0.01);
+  s.nextDueSec(0.01);   // builds ahead internally
+  s.enqueue({ id: 'now' }, { policy: 'immediate' });
+  const out = s.collect(0.01, 0.025);
+  assert.deepEqual(out.map(o => o.msg.id), ['now', 'p']);
+});
+test('sources that cannot send add no load and are dropped from the queue', () => {
+  const s = createBusScheduler({ id: 'x', protocol: '1553B' }, [{ id: 'p', periodMs: 12.5 }], { wireUs: () => 300, canSend: (m) => m.id !== 'p' });
+  s.enqueue({ id: 'q' }, { policy: 'spare', count: 2 });
+  const out = s.collect(0, 0.0125 * 3);
+  assert.ok(out.every(o => o.msg.id === 'q'));
+  assert.equal(s.stats().loadHistory.at(-1), 0);
+});
+test('engine logs a frame overrun to the system log', () => {
+  const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('uh60'), 'uh60m');
+  const bus = sim.config.buses.find(b => b.protocol === '1553B');
+  const m = sim.config.messages.find(x => x.bus === bus.id);
+  sim.queueAperiodic(bus.id, m.id, { policy: 'immediate', count: 400 });
+  sim.tick(0.05);
+  assert.ok(sim.getBusTiming(bus.id).overruns >= 1);
+  assert.ok(sim.log.some(f => f.isSystem && /^FRAME OVERRUN: minor frame \d of major frame \d+ needed \d+ µs, but a minor frame is only 12,500 µs\.$/.test(f.summary || '')), 'overrun line in system log');
+  assert.equal(sim.getBusTiming('nope'), null);
+});
+test('stepOneFrame advances to just past the next due time and logs a new frame', () => {
+  const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('uh60'), 'uh60m');
+  const due = Math.min(...[...sim.busState.values()].map(b => b.scheduler.nextDueSec(sim.simTime)));
+  const t0 = sim.simTime, n0 = sim.log.length;
+  sim.stepOneFrame();
+  assert.ok(sim.simTime > due && sim.simTime - due < 0.01, `simTime ${sim.simTime} vs due ${due}`);
+  assert.ok(sim.simTime > t0);
+  assert.ok(sim.log.length > n0);
+});
+
 summary();

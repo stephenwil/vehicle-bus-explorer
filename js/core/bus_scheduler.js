@@ -35,7 +35,9 @@ export function quantisePeriodMinors(periodMs) {
 const periodOf = (m) => m.periodMs || DEFAULT_PERIOD_MS;
 
 class BusScheduler {
-  constructor(busCfg, messages, wireUs) {
+  constructor(busCfg, messages, wireUs, canSend = null) {
+    this.wireFn = wireUs;
+    this.canSend = canSend || (() => true);
     this.kind = schedulerKind(busCfg.protocol);
     this.busId = busCfg.id;
     this.messages = messages;
@@ -55,6 +57,12 @@ class BusScheduler {
     this.busFree = 0;
     this.busy = new Map();   // frame index -> { usedUs, txs }
     this.closed = 0;         // frames already closed into the stats
+    this.collectedUs = 0;    // end of the last collected window: frames starting at or before it count as started
+    this.nextStartUs = 0;    // bc_frame: actual start of the next minor frame (carries overrun lateness)
+    this.bcRecs = [];        // bc_frame: built, not yet closed minor frames
+    this.burstSeq = 0;
+    this.immQ = []; this.spareQ = [];   // aperiodic queues: { msg, wire, afterUs }
+    this.events = [];        // pending notifications for the engine (frame overruns)
     this.lastLoadPct = 0; this.peakLoadPct = 0; this.overruns = 0;
     this.loadHistory = []; this.current = [];
   }
@@ -103,8 +111,12 @@ class BusScheduler {
     this.builtTo = Math.max(this.builtTo, untilUs);
   }
 
-  _push(i, startUs, latencyUs = 0) {
-    const ev = { i, startUs, latencyUs };
+  _m(ev) { return ev.msg || this.messages[ev.i]; }
+  _w(ev) { return ev.wire ?? this.wire[ev.i]; }
+
+  _push(i, startUs, latencyUs = 0, extra = null) {
+    if (!extra && !this.canSend(this.messages[i])) return;   // powered-off / shed / isolated sources add no load
+    const ev = { i, startUs, latencyUs, ...extra };
     let k = this.pending.length;
     while (k > 0 && this.pending[k - 1].startUs > startUs) k--;
     this.pending.splice(k, 0, ev);
@@ -112,15 +124,50 @@ class BusScheduler {
 
   _buildBc(untilUs) {
     const { MINOR_US, IMG_US } = TIMING;
-    while (this.nextUnit * MINOR_US < untilUs) {
-      const start = this.nextUnit * MINOR_US;
+    while (this.nextStartUs < untilUs) {
+      const n = this.nextUnit, start = this.nextStartUs;
+      const rec = { n, startUs: start, imm: [], spare: [], txs: [], used: 0, over: false, reported: false, end: 0 };
       let t = start;
-      for (const i of this.minorTable[this.nextUnit % this.cycleMinors]) {
-        this._push(i, t);
-        t += this.wire[i] + IMG_US;
+      const place = (msg, i, wire) => {
+        this._push(i, t, 0, { msg, wire, f: n });
+        rec.txs.push({ name: msg.name || msg.id, startUs: t - start, durUs: wire });
+        t += wire + IMG_US;
+      };
+      // one immediate burst (one enqueue call) per minor frame; later bursts wait for the following frames
+      let head = 0;
+      while (head < this.immQ.length && this.immQ[head].afterUs < start && this.immQ[head].burst === this.immQ[0].burst) head++;
+      const imm = this.immQ.splice(0, head);
+      rec.imm.push(...imm);
+      for (const it of imm) if (this.canSend(it.msg)) place(it.msg, -1, it.wire);
+      for (const i of this.minorTable[n % this.cycleMinors]) if (this.canSend(this.messages[i])) place(this.messages[i], i, this.wire[i]);
+      while (this.spareQ.length && this.spareQ[0].afterUs < start) {
+        const it = this.spareQ[0];
+        if (this.canSend(it.msg)) {
+          if (t - start + it.wire + IMG_US > MINOR_US) break;   // no room left: wait for a later frame
+          place(it.msg, -1, it.wire);
+        }
+        rec.spare.push(this.spareQ.shift());
       }
+      rec.used = t - start;
+      rec.over = rec.used > MINOR_US;
+      rec.end = Math.max((n + 1) * MINOR_US, start + rec.used);   // an overrun starts the next minor frame late
+      this.bcRecs.push(rec);
       this.nextUnit++;
+      this.nextStartUs = rec.end;
     }
+  }
+
+  // Forget minor frames that were generated ahead of time but have not started, returning their
+  // aperiodic items to the queues so a later enqueue (or state change) is applied to them.
+  _rollbackUnstarted() {
+    if (this.kind !== 'bc_frame') return;
+    while (this.bcRecs.length && this.bcRecs[this.bcRecs.length - 1].startUs > this.collectedUs) {
+      const r = this.bcRecs.pop();
+      this.immQ.unshift(...r.imm); this.spareQ.unshift(...r.spare);
+      this.nextUnit = r.n; this.nextStartUs = r.startUs;
+    }
+    this.pending = this.pending.filter(e => e.f === undefined || e.f < this.nextUnit);
+    this.builtTo = Math.min(this.builtTo, this.collectedUs);
   }
 
   _buildTdma(untilUs) {
@@ -155,12 +202,36 @@ class BusScheduler {
       });
       this.queue.sort((a, b) => idOf(a.i) - idOf(b.i) || a.i - b.i);
       const q = this.queue.shift();
-      this._push(q.i, now, now - q.dueUs);
+      if (!this.canSend(this.messages[q.i])) continue;   // silent source: it never takes the bus
+      this._push(q.i, now, now - q.dueUs, {});
       this.busFree = now + this.wire[q.i];
     }
   }
 
   // ---- public ---------------------------------------------------------------
+  // Queue an aperiodic message. 'spare' copies only fit where a minor frame still has room;
+  // 'immediate' copies go first in the next minor frame that has not started, whatever that costs.
+  enqueue(msg, { policy = 'spare', count = 1 } = {}) {
+    const wire = Math.max(0, this.wireFn(msg) || 100);
+    this._rollbackUnstarted();
+    const n = Math.max(0, Math.floor(count));
+    if (this.kind === 'bc_frame') {
+      const q = policy === 'immediate' ? this.immQ : this.spareQ;
+      const burst = ++this.burstSeq;
+      for (let k = 0; k < n; k++) q.push({ msg, wire, afterUs: this.collectedUs, burst });
+      return;
+    }
+    // other bus types have no minor frames: send the copies back to back from the current time
+    const gap = this.kind === 'tdma' ? TIMING.TDMA_GAP_US : 0;
+    let t = this.collectedUs;
+    for (let k = 0; k < n && this.canSend(msg); k++) { this._push(-1, t, 0, { msg, wire }); t += wire + gap; }
+  }
+
+  spareQueued() { return this.spareQ.length; }
+
+  // overrun notifications since the last call
+  drainEvents() { const e = this.events; this.events = []; return e; }
+
   collect(t0Sec, t1Sec) {
     const t1 = Math.round(t1Sec * 1e6);
     this._build(t1);
@@ -168,51 +239,71 @@ class BusScheduler {
     while (this.pending.length && this.pending[0].startUs < t1) {
       const ev = this.pending.shift();
       this._account(ev);
-      out.push({ msg: this.messages[ev.i], tsSec: ev.startUs / 1e6, latencyUs: ev.latencyUs });
+      out.push({ msg: this._m(ev), tsSec: ev.startUs / 1e6, latencyUs: ev.latencyUs });
+    }
+    for (const r of this.bcRecs) {
+      if (r.startUs >= t1) break;
+      if (r.over && !r.reported) { this.overruns++; this.events.push({ type: 'overrun', frame: r.n, usedUs: Math.round(r.used) }); }
+      r.reported = true;
     }
     this._closeFrames(t1);
+    this.collectedUs = Math.max(this.collectedUs, t1);
     return out;
   }
 
   // earliest transaction time strictly after afterSec (Infinity if the bus carries nothing)
   nextDueSec(afterSec) {
     const after = Math.round(afterSec * 1e6);
-    if (!this.messages.length) return Infinity;
+    if (!this.messages.length && !this.immQ.length && !this.spareQ.length && !this.pending.length) return Infinity;
     let until = Math.max(this.builtTo, after);
+    let found = Infinity;
     for (let n = 0; n < 4096; n++) {
       this._build(until);
       const ev = this.pending.find(e => e.startUs > after);
-      if (ev) return ev.startUs / 1e6;
+      if (ev) { found = ev.startUs / 1e6; break; }
       until += this.frameUs;
     }
-    return Infinity;
+    this._rollbackUnstarted();   // looking ahead must not commit minor frames that have not started
+    return found;
   }
 
   _frameOf(us) { return Math.floor(us / this.frameUs); }
   _frameEnd(f) { return (f + 1) * this.frameUs; }
 
   _account(ev) {
+    if (this.kind === 'bc_frame') return;   // bc_frame load is taken from the built minor frame
     const f = this._frameOf(ev.startUs);
     if (f < this.closed) return;
     let rec = this.busy.get(f);
     if (!rec) this.busy.set(f, rec = { usedUs: 0, txs: [] });
-    const dur = this.wire[ev.i];
-    const gap = this.kind === 'bc_frame' ? TIMING.IMG_US : this.kind === 'tdma' ? TIMING.TDMA_GAP_US : 0;
+    const dur = this._w(ev), m = this._m(ev);
+    const gap = this.kind === 'tdma' ? TIMING.TDMA_GAP_US : 0;
     rec.usedUs += dur + gap;
-    rec.txs.push({ name: this.messages[ev.i].name || this.messages[ev.i].id, startUs: ev.startUs - f * this.frameUs, durUs: dur });
+    rec.txs.push({ name: m.name || m.id, startUs: ev.startUs - f * this.frameUs, durUs: dur });
+  }
+
+  _record(usedUs, txs) {
+    this.lastLoadPct = usedUs / this.frameUs * 100;
+    this.peakLoadPct = Math.max(this.peakLoadPct, this.lastLoadPct);
+    this.loadHistory.push(this.lastLoadPct);
+    if (this.loadHistory.length > HISTORY_LEN) this.loadHistory.shift();
+    this.current = txs;
+    this.closed++;
   }
 
   _closeFrames(t1) {
+    if (this.kind === 'bc_frame') {
+      while (this.bcRecs.length && this.bcRecs[0].end <= t1) {
+        const r = this.bcRecs.shift();
+        this._record(r.used, r.txs);
+      }
+      return;
+    }
     while (this._frameEnd(this.closed) <= t1) {
       const rec = this.busy.get(this.closed) || { usedUs: 0, txs: [] };
       this.busy.delete(this.closed);
-      this.lastLoadPct = rec.usedUs / this.frameUs * 100;
-      this.peakLoadPct = Math.max(this.peakLoadPct, this.lastLoadPct);
-      this.loadHistory.push(this.lastLoadPct);
-      if (this.loadHistory.length > HISTORY_LEN) this.loadHistory.shift();
-      if ((this.kind === 'bc_frame' || this.kind === 'tdma') && rec.usedUs > this.frameUs) this.overruns++;
-      this.current = rec.txs;
-      this.closed++;
+      if (this.kind === 'tdma' && rec.usedUs > this.frameUs) this.overruns++;
+      this._record(rec.usedUs, rec.txs);
     }
   }
 
@@ -225,6 +316,6 @@ class BusScheduler {
   }
 }
 
-export function createBusScheduler(busCfg, messages, { wireUs }) {
-  return new BusScheduler(busCfg, messages, wireUs);
+export function createBusScheduler(busCfg, messages, { wireUs, canSend = null }) {
+  return new BusScheduler(busCfg, messages, wireUs, canSend);
 }

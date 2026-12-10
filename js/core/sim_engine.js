@@ -138,7 +138,10 @@ export class BusSimEngine {
     for (const bs of this.busState.values()) {
       const msgs = this.config.messages.filter(m => m.bus === bs.id);
       const wire = new Map(msgs.map(m => [m, this._dryRun(bs, m)]));
-      bs.scheduler = createBusScheduler(bs, msgs, { wireUs: (m) => wire.get(m) });
+      bs.scheduler = createBusScheduler(bs, msgs, {
+        wireUs: (m) => wire.get(m) ?? this._dryRun(bs, m),
+        canSend: (m) => this._canSend(m),
+      });
     }
 
     for (let k = 0; k < 28; k++) {
@@ -154,11 +157,29 @@ export class BusSimEngine {
   }
 
   triggerEventMessage(msgId) {
-    const known = this.config.messages.find(m => m.id === msgId);
-    if (known) { this._transmitMessage(known, true); return true; }
-    const fallback = this.config.messages.find(m => m.protocol === '1760E' || m.isEvent);
-    if (fallback) { this._transmitMessage(fallback, true); return true; }
-    return false;
+    const msg = this.config.messages.find(m => m.id === msgId)
+      || this.config.messages.find(m => m.protocol === '1760E' || m.isEvent);
+    return msg ? this.queueAperiodic(msg.bus, msg.id, { policy: 'spare' }) : false;
+  }
+
+  // Queue an aperiodic message on a bus: 'spare' uses leftover minor-frame time, 'immediate' goes first.
+  queueAperiodic(busId, msgId, { policy = 'spare', count = 1 } = {}) {
+    const bs = this.busState.get(busId);
+    const msg = this.config.messages.find(m => m.id === msgId && m.bus === busId);
+    if (!bs || !msg) return false;
+    bs.scheduler.enqueue(msg, { policy, count });
+    return true;
+  }
+
+  getBusTiming(busId) {
+    const bs = this.busState.get(busId);
+    if (!bs) return null;
+    return { ...bs.scheduler.stats(), spareQueued: bs.scheduler.spareQueued() };
+  }
+
+  _canSend(msg) {
+    const n = this.nodeState.get(msg.src);
+    return !!n && n.powered && !n.shed && !n.isolated && !(msg.requiresRadar && !this.plant.radarOn);
   }
 
   // ── Fault Injection ────────────────────────────────────────────────────────
@@ -388,6 +409,13 @@ export class BusSimEngine {
     for (const bs of this.busState.values()) due.push(...bs.scheduler.collect(t0, this.simTime));
     due.sort((a, b) => a.tsSec - b.tsSec);
     for (const d of due) this._transmitMessage(d.msg, spawnVisuals, false, d.tsSec);
+    // logged after the frames so the line stays at the top of a long burst
+    for (const bs of this.busState.values()) {
+      for (const e of bs.scheduler.drainEvents()) {
+        if (e.type !== 'overrun') continue;
+        this._pushSystemLog('OVERRUN', `FRAME OVERRUN: minor frame ${e.frame % 8} of major frame ${Math.floor(e.frame / 8)} needed ${e.usedUs} µs, but a minor frame is only 12,500 µs.`, true);
+      }
+    }
 
     for (const bs of this.busState.values()) {
       // smoothed for display: a single minor frame's load is spiky
