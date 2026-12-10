@@ -10,6 +10,7 @@ import { renderCrewDisplay, displayPages } from './display_canvas.js';
 import { computeWarnings } from '../core/warnings.js';
 import { renderFrameDecoder, resetDecoderFlip } from './decoder_view.js';
 import { renderWireAndTiming, scopeZoom, scopePan } from './wire_scope.js';
+import { resolveSelect } from '../core/scenario_runner.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -29,6 +30,7 @@ let logFilterErr = false;
 // Active scenario state
 let activeScenario = null;
 let scenarioStepIdx = 0;
+let stepSelectDone = true;   // false while the step's `select` still has to find a frame
 
 // ── 3D Viewport ──────────────────────────────────────────────────────────────
 const viewport = new BusViewport3D($('glCanvas'), $('labelLayer'), (nodeId) => {
@@ -77,7 +79,7 @@ const appHandle = {
 };
 
 // Test hook (used by tests/ui_smoke.mjs)
-window.__vbe = { sim, app: appHandle };
+window.__vbe = { sim, app: appHandle, viewport, startScenario: (sid) => startScenario(sid) };
 
 function loadActiveVehicle(resetScenario = true) {
   if (resetScenario) stopScenario();
@@ -510,7 +512,12 @@ function applyScenarioStep() {
   const step = activeScenario.steps[scenarioStepIdx];
   if (!step) { stopScenario(); return; }
   if (step.action) step.action(sim, appHandle);
+  // Focus after the action: a variant switch inside it rebuilds the scene and clears any earlier focus.
+  viewport.focus(step.focus || null);
+  if (step.camera) viewport.setCameraPreset(step.camera);
+  stepSelectDone = !step.select;
   if (step.tab) showTab(step.tab);
+  pollScenario();
   renderFaults();
   renderControls();
 
@@ -518,13 +525,39 @@ function applyScenarioStep() {
   bar.style.display = 'flex';
   $('scenTitle').textContent = `${activeScenario.name} — Step ${scenarioStepIdx + 1}/${activeScenario.steps.length}: ${step.title}`;
   $('scenText').textContent = step.text;
+  $('scenEvidence').textContent = step.evidence || '';
+  $('scenEvidence').hidden = !step.evidence;
   $('btnScenNext').textContent = scenarioStepIdx + 1 >= activeScenario.steps.length ? 'Finish ✓' : 'Next Step →';
+}
+
+// Polled every UI tick: enables Next once waitFor holds, and applies `select` / `scope` (after the wait, once a frame matches).
+function pollScenario() {
+  if (!activeScenario) return;
+  const step = activeScenario.steps[scenarioStepIdx];
+  if (!step) return;
+  const waiting = !!step.waitFor && !step.waitFor(sim);
+  $('btnScenNext').disabled = waiting;
+  const wt = $('scenWait');
+  wt.hidden = !waiting;
+  if (waiting) wt.textContent = step.waitText || 'Waiting for the simulation…';
+  if (waiting || stepSelectDone) return;
+  const frame = resolveSelect(sim, step.select);
+  if (!frame) return;
+  stepSelectDone = true;
+  sim.selectedFrame = frame;
+  if (step.scope) {
+    selectedBusId = frame.busId;
+    showTab('wire');   // same path as the Bus Log Scope button
+  } else if (activeTab === 'decoder') renderDecoder();
 }
 
 function stopScenario() {
   activeScenario = null;
   scenarioStepIdx = 0;
+  stepSelectDone = true;
+  viewport.focus(null);
   $('scenBanner').style.display = 'none';
+  $('btnScenNext').disabled = false;
   if (sim.config) renderScenarios();
 }
 
@@ -576,6 +609,7 @@ $('btnRepairAll').onclick = () => {
 $('logProtoFilter').onchange = (e) => { logFilterProto = e.target.value; renderBusLog(true); };
 $('logErrOnly').onchange = (e) => { logFilterErr = e.target.checked; renderBusLog(true); };
 $('btnScenNext').onclick = () => {
+  if ($('btnScenNext').disabled) return;
   scenarioStepIdx++;
   if (!activeScenario || scenarioStepIdx >= activeScenario.steps.length) stopScenario();
   else applyScenarioStep();
@@ -605,6 +639,7 @@ function frame(now) {
     const faultsCount = sim.activeFaults.size;
     $('hudStats').innerHTML = `t=${sim.simTime.toFixed(1)}s · <b>${totalTx}</b> frames · ${totalErr ? `<span style="color:#f87171">${totalErr} err</span>` : '0 err'} · ${faultsCount ? `<span style="color:#fbbf24">${faultsCount} fault(s)</span>` : 'NOMINAL'}`;
 
+    pollScenario();
     if (activeTab === 'display') renderDisplay();
     else if (activeTab === 'log') renderBusLog(false);
     else if (activeTab === 'wire') renderWire();

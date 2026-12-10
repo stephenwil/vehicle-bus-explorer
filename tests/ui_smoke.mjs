@@ -177,6 +177,45 @@ try {
   const gp = await page.evaluate(() => ({ s: window.__vbe.sim.plant.steer, t: window.__vbe.sim.plant.throttle }));
   if (!(gp.s === 2 && gp.t > 0)) throw new Error('ground pad keys: ' + JSON.stringify(gp));
 
+  // 8c. Scenario player: focus dims the scene, select+scope opens the Wire tab, waitFor gates Next, exit restores
+  await page.goto(`http://127.0.0.1:${port}/?vehicle=uh60`, { waitUntil: 'networkidle' });
+  await page.waitForTimeout(600);
+  await page.evaluate(() => {
+    const { sim, startScenario } = window.__vbe;
+    const bus = sim.config.buses.find(b => b.protocol === '1553B');
+    let t0 = null;
+    sim.config.scenarios.push({ id: 'smoke_player', name: 'Smoke player', summary: 's', steps: [
+      { title: 'Focus and scope', text: 'Look at the trace.', evidence: 'Look at the scope trace of the selected frame.', tab: 'display',
+        focus: { buses: [bus.id] }, camera: 'top', select: { busId: bus.id }, scope: true,
+        action: (s) => { t0 = s.simTime; }, waitFor: (s) => s.simTime > t0 + 0.8, waitText: 'Waiting for 0.8 s of bus time' },
+      { title: 'Done', text: 'End.' },
+    ] });
+    startScenario('smoke_player');
+  });
+  await page.waitForTimeout(100);
+  if (!(await page.$eval('#btnScenNext', b => b.disabled))) throw new Error('Next should be disabled while waiting');
+  if (!(await page.innerText('#scenWait')).includes('Waiting for')) throw new Error('waitText not shown');
+  if (!(await page.innerText('#scenEvidence')).includes('scope trace')) throw new Error('evidence not shown');
+  const dimmed = await page.evaluate(() => {
+    const v = window.__vbe.viewport;
+    return { nodes: [...v.nodeMeshes.values()].filter(i => i.mat.opacity === 0.15).length, total: v.nodeMeshes.size };
+  });
+  if (!(dimmed.nodes > 0 && dimmed.nodes < dimmed.total)) throw new Error('focus did not dim a strict subset of nodes: ' + JSON.stringify(dimmed));
+  await page.waitForTimeout(1500);
+  if (await page.$eval('#btnScenNext', b => b.disabled)) throw new Error('Next did not re-enable after waitFor held');
+  if (await page.isHidden('#pane-wire')) throw new Error('scope: true did not open the Wire tab');
+  const sel = await page.evaluate(() => ({ bus: window.__vbe.sim.selectedFrame?.busId, want: window.__vbe.sim.config.buses.find(b => b.protocol === '1553B').id }));
+  if (sel.bus !== sel.want) throw new Error('select did not pick a frame on the bus: ' + JSON.stringify(sel));
+  await page.screenshot({ path: path.join(outDir, 'qa_scenario_focus.png') });
+  await page.click('#btnScenNext');
+  await page.click('#btnScenNext');   // finish -> stopScenario clears focus
+  const restored = await page.evaluate(() => {
+    const v = window.__vbe.viewport;
+    return [...v.nodeMeshes.values()].every(i => i.mat.opacity === 1 && !i.mat.transparent && i.ringMat.opacity === 0.65)
+      && [...v.busGroups.values()].every(g => { let ok = true; g.traverse(o => { if (o.material && ![0.72, 0.35].includes(o.material.opacity)) ok = false; }); return ok; });
+  });
+  if (!restored) throw new Error('viewport.focus(null) did not restore original opacities');
+
   // 9. Decoder additions: 1553 mode code (MC17 broadcast sync) and CAN error frame
   await page.goto(`http://127.0.0.1:${port}/?vehicle=uh60`, { waitUntil: 'networkidle' });
   await page.waitForTimeout(600);

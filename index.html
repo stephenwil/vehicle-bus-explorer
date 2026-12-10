@@ -99,6 +99,9 @@ main { display: grid; grid-template-columns: 1fr 470px; min-height: 0; }
 }
 #scenTitle { font: 700 12px var(--sans); color: #7dd3fc; margin-bottom: 2px; }
 #scenText { font-size: 11.5px; color: #dbeafe; }
+#scenEvidence { font-size: 11.5px; font-weight: 700; color: #fde68a; margin-top: 3px; }
+#scenWait { font: 600 11px var(--mono); color: #fbbf24; margin-top: 3px; }
+#btnScenNext:disabled { opacity: 0.45; cursor: not-allowed; }
 
 /* Right Tabbed Panel */
 aside {
@@ -292,6 +295,8 @@ canvas.panel-cv { width: 100%; height: auto; display: block; border-radius: 6px;
         <div>
           <div id="scenTitle"></div>
           <div id="scenText"></div>
+          <div id="scenEvidence" hidden></div>
+          <div id="scenWait" hidden></div>
         </div>
         <div style="display:flex;gap:6px;flex:none">
           <button id="btnScenNext" class="b on" type="button">Next Step →</button>
