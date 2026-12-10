@@ -47,7 +47,7 @@ test('1760E and STANAG 3910 traces: 1553 words plus optical burst field', () => 
   const d = encodeStanag3910({ hsWordCount: 32 });
   const t3 = frameToTrace({ protocol: 'STANAG3910', decoded: d });
   const opt = t3.fields.find(f => f.lane === 'optical');
-  assert.ok(Math.abs(opt.endUs - opt.startUs - (32 * 16 + 120) / 20) < 1e-9);
+  assert.ok(Math.abs(opt.endUs - opt.startUs - d.hsUs) < 1e-9);
   assert.equal(opt.startUs, d.lsCmd.wireUs);
   assert.ok(t3.durationUs >= opt.endUs);
 });
@@ -62,6 +62,12 @@ test('ARINC 429 trace returns to null between bits and labels the octal label', 
   const bit = d.wireUs / 36;
   assert.equal(t.fields.find(f => f.lane === 'label').endUs, 8 * bit);
   assert.equal(t.fields.find(f => f.lane === 'parity').startUs, 31 * bit);
+});
+
+test('ARINC 429 bit time tracks speedKbps', () => {
+  const t = frameToTrace({ protocol: 'ARINC429', decoded: encodeArinc429({ labelOctal: 0o203, speedKbps: 12.5 }) });
+  assert.equal(t.fields.find(f => f.lane === 'label').endUs, 8 * 80);
+  assert.equal(t.durationUs, 36 * 80);
 });
 
 test('ARINC 429 corrupted parity sets error on the parity field', () => {
