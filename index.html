@@ -99,6 +99,9 @@ main { display: grid; grid-template-columns: 1fr 470px; min-height: 0; }
 }
 #scenTitle { font: 700 12px var(--sans); color: #7dd3fc; margin-bottom: 2px; }
 #scenText { font-size: 11.5px; color: #dbeafe; }
+#scenEvidence { font-size: 11.5px; font-weight: 700; color: #fde68a; margin-top: 3px; }
+#scenWait { font: 600 11px var(--mono); color: #fbbf24; margin-top: 3px; }
+#btnScenNext:disabled { opacity: 0.45; cursor: not-allowed; }
 
 /* Right Tabbed Panel */
 aside {
@@ -141,6 +144,12 @@ aside {
 .ctrl-list { display: flex; flex-direction: column; gap: 7px; }
 .ctrl-range { display: grid; grid-template-columns: 155px 1fr 54px; align-items: center; gap: 8px; font-size: 11.5px; }
 .ctrl-range input { width: 100%; accent-color: var(--accent); }
+#stickPad { position: relative; width: 100%; max-width: 260px; aspect-ratio: 1; margin: 4px auto; background: #0b1220; border: 1px solid #334155; border-radius: 8px; touch-action: none; cursor: crosshair; outline: none; }
+#stickPad:focus-visible { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56,189,248,.35); }
+#stickPad .pad-h, #stickPad .pad-v { position: absolute; background: #334155; }
+#stickPad .pad-h { left: 0; right: 0; top: 50%; height: 1px; }
+#stickPad .pad-v { top: 0; bottom: 0; left: 50%; width: 1px; }
+#stickDot { position: absolute; width: 16px; height: 16px; margin: -8px 0 0 -8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent); pointer-events: none; }
 .ctrl-range output { font: 700 11.5px var(--mono); text-align: right; color: #7dd3fc; }
 .ctrl-tog { text-align: left; display: flex; justify-content: space-between; padding: 6px 10px; }
 
@@ -192,6 +201,21 @@ table.t .d { font-family: var(--sans); color: var(--ink2); font-size: 11px; }
 .b-eof { background: #1e293b; color: #64748b; }
 .code-box { background: #070d18; border: 1px solid #1c2c46; border-radius: 5px; padding: 7px; font: 10.5px var(--mono); color: #93c5fd; overflow-x: auto; margin: 6px 0 0; }
 
+/* MFD page keys & caution/warning panel */
+.mfd-pages { display: flex; gap: 4px; margin-top: 6px; }
+.mfd-pages button {
+  flex: 1; background: #0b1628; border: 1px solid #24395c; color: #93c5fd; border-radius: 4px;
+  padding: 4px 0; font: 700 10.5px var(--mono); cursor: pointer;
+}
+.mfd-pages button:hover { background: #142642; }
+.mfd-pages button.on { background: #1c365e; border-color: var(--accent); color: #e0f2fe; }
+.cw-panel { display: flex; flex-direction: column; gap: 3px; }
+.cw { font: 700 11px var(--mono); padding: 4px 8px; border-radius: 4px; border: 1px solid; cursor: help; }
+.cw-WARNING { background: rgba(239, 68, 68, 0.2); border-color: #ef4444; color: #fca5a5; }
+.cw-CAUTION { background: rgba(245, 158, 11, 0.18); border-color: #f59e0b; color: #fde68a; }
+.cw-ADVISORY { background: rgba(34, 211, 238, 0.12); border-color: #22d3ee; color: #a5f3fc; }
+.cw-none { font: 600 11px var(--mono); color: #4ade80; }
+
 /* Wire & Timing */
 .bus-row { border: 1px solid #1c2c46; border-radius: 6px; padding: 7px 8px; margin-bottom: 6px; cursor: pointer; background: #0c1424; }
 .bus-row.sel { border-color: var(--accent); background: #11213a; }
@@ -199,12 +223,24 @@ table.t .d { font-family: var(--sans); color: var(--ink2); font-size: 11px; }
 .bus-slots { display: flex; gap: 2px; height: 10px; margin: 5px 0 4px; align-items: center; }
 .bus-slots i { flex: 1; max-width: 12px; height: 10px; border-radius: 2px; display: block; }
 .bus-meta { display: flex; justify-content: space-between; font: 10px var(--mono); color: var(--ink3); }
+.load-row { display: flex; align-items: center; gap: 8px; margin-top: 5px; font-size: 10px; }
+.load-row .mono { font-family: var(--mono); color: var(--ink2); white-space: nowrap; }
+.load-row small { color: var(--ink3); }
+.load-track { position: relative; flex: 1; height: 8px; background: #09111f; border: 1px solid #1e2f4d; border-radius: 99px; overflow: hidden; }
+.load-fill { height: 100%; }
+.load-peak { position: absolute; top: 0; bottom: 0; width: 2px; background: #e2e8f0; opacity: .75; }
+.ovr { color: #ef4444; } .spare { color: #fbbf24; }
+.scope-ctl .b { padding: 2px 8px; margin-left: 3px; }
 .pwr-track { height: 10px; background: #09111f; border: 1px solid #1e2f4d; border-radius: 99px; overflow: hidden; margin-top: 7px; }
 .pwr-fill { height: 100%; transition: width .2s; }
 .pwr-warn { margin-top: 7px; padding: 6px 8px; border-radius: 5px; background: rgba(239, 68, 68, 0.16); border: 1px solid rgba(239, 68, 68, 0.45); color: #fecaca; font-size: 11px; }
 
 /* Faults & Scenarios */
-#faultGrid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+#faultGrid { display: flex; flex-direction: column; gap: 6px; }
+.fault-sec { border: 1px solid #1e2f4d; border-radius: 6px; padding: 4px 8px; }
+.fault-sec summary { cursor: pointer; font-size: 12px; font-weight: 600; padding: 3px 0; }
+.fault-sec summary small { font-weight: 400; color: var(--ink3); margin-left: 6px; }
+.fault-sec-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 4px 0 6px; }
 .fault-btn { text-align: left; padding: 7px 8px; white-space: normal; }
 .fault-btn b { display: block; font-size: 11.5px; margin-bottom: 2px; }
 .fault-btn small { display: block; font: 400 10.5px var(--sans); color: var(--ink2); line-height: 1.3; }
@@ -259,6 +295,8 @@ canvas.panel-cv { width: 100%; height: auto; display: block; border-radius: 6px;
         <div>
           <div id="scenTitle"></div>
           <div id="scenText"></div>
+          <div id="scenEvidence" hidden></div>
+          <div id="scenWait" hidden></div>
         </div>
         <div style="display:flex;gap:6px;flex:none">
           <button id="btnScenNext" class="b on" type="button">Next Step →</button>
@@ -286,6 +324,11 @@ canvas.panel-cv { width: 100%; height: auto; display: block; border-radius: 6px;
           <div class="card">
             <h3>Bus-Fed Crew Display (Draws Only Received Packets)</h3>
             <canvas id="mfdCanvas" class="panel-cv" width="440" height="220"></canvas>
+            <div id="mfdPages" class="mfd-pages"></div>
+          </div>
+          <div class="card">
+            <h3>Caution / Warning Panel</h3>
+            <div id="cwPanel" class="cw-panel"></div>
           </div>
           <div class="card">
             <h3>Signal Freshness Table</h3>
@@ -335,8 +378,21 @@ canvas.panel-cv { width: 100%; height: auto; display: block; border-radius: 6px;
             <div id="wireBusList"></div>
           </div>
           <div class="card">
-            <h3>Physical Layer Oscilloscope</h3>
-            <canvas id="scopeCanvas" class="panel-cv" width="440" height="145"></canvas>
+            <h3>Frame Timeline (click a box to scope that frame)</h3>
+            <canvas id="timelineCanvas" class="panel-cv" width="440" height="84"></canvas>
+          </div>
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+              <h3 style="margin:0">Scope &amp; Logic Analyser</h3>
+              <span class="scope-ctl">
+                <button id="scopeLeft" class="b" type="button" title="Pan left">◀</button>
+                <button id="scopeRight" class="b" type="button" title="Pan right">▶</button>
+                <button id="scopeZoomOut" class="b" type="button" title="Zoom out">−</button>
+                <button id="scopeZoomIn" class="b" type="button" title="Zoom in">+</button>
+              </span>
+            </div>
+            <canvas id="scopeCanvas" class="panel-cv" width="440" height="160"></canvas>
+            <canvas id="logicCanvas" class="panel-cv" width="440" height="100" style="margin-top:6px"></canvas>
           </div>
           <div class="card">
             <h3>Power Rail SWaP-C Monitor</h3>

@@ -85,3 +85,32 @@ export function makeCommonFaults({ has1553 = true, hasCan = false, hasGbe = true
   );
   return f;
 }
+
+// ── Scenario evidence helpers (Typhoon / UH-60 bus-teaching scenarios) ───────
+// Bus-load: the peak load and minor-frame count when the spare-time dump was queued, so the step can
+// wait for frames to close after it and check that the peak really rose above the periodic schedule.
+const dumpMark = new Map();
+export function markDump(sim, busId) {
+  const t = sim.getBusTiming(busId);
+  dumpMark.set(busId, { peak: t.peakLoadPct, frameIdx: t.frameIdx });
+}
+export function dumpDrained(sim, busId, msgId) {
+  const t = sim.getBusTiming(busId), m = dumpMark.get(busId);
+  return !!m && t.spareQueued === 0 && sim.log.some(f => f.msgId === msgId) && t.frameIdx >= m.frameIdx + 3;
+}
+export function dumpPeakRose(sim, busId, byPct = 10) {
+  const m = dumpMark.get(busId);
+  return !!m && sim.getBusTiming(busId).peakLoadPct > m.peak + byPct;
+}
+
+// BC takeover: the bus is still silent and its last closed minor frame began after the BC failed,
+// so the frame timeline shows an empty (missed) minor frame.
+export function silentFrameShown(sim, busId) {
+  const bs = sim.busState.get(busId), t = sim.getBusTiming(busId);
+  return !!bs?.bcFail && !bs.bcFail.tookOver && t.current.length === 0
+    && (t.frameIdx - 1) * t.frameUs / 1e6 >= bs.bcFail.atSec - 1e-9;
+}
+// Step the (paused) sim minor frame by minor frame until a missed frame has closed; stops before the takeover.
+export function showSilentFrame(sim, busId) {
+  for (let i = 0; i < 4 && !silentFrameShown(sim, busId); i++) sim.stepOneFrame();
+}

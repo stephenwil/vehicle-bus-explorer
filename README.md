@@ -18,6 +18,8 @@ Deep links work out of the box:
 - `?vehicle=f35&variant=f35b&scenario=f35_loop_heal`
 - `?vehicle=ranger&variant=px3_wildtrak&scenario=ranger_gwm_gateway`
 - `?vehicle=uh60&variant=mh60m_dap&scenario=uh60_1553_failover`
+- `?vehicle=typhoon&variant=tranche3a&scenario=typhoon_bus_load`
+- `?vehicle=uh60&variant=uh60m&scenario=uh60_bc_takeover`
 - `?vehicle=abrams&variant=m1a2_sepv3_trophy&scenario=abrams_full_killchain`
 - `?vehicle=stryker&variant=mshorad&scenario=stryker_mshorad_cue`
 
@@ -45,6 +47,14 @@ Deep links work out of the box:
 - **10-Protocol Bit-Accurate Frame Decoder:** Inspect `MIL-STD-1553B` 20-bit words + odd parity, `STANAG 3910` 1M LS + 20M Optical CRC-16 CCITT, `SAE AS5643` IEEE 1394b `tcode=0xA` + Header/Data CRC-32 + Vertical Parity Check (`VPC`), `2GFC` Fibre Channel, `ARINC 429` 32-bit octal labels/SSM, `SAE J1939` (29-bit) & `ISO 11898` (11-bit) CAN with real `CRC-15` (`0x4599`) and yellow bit-stuffing strips, `MIL-STD-1760E` Word 31 two's-complement checkword + safety interlocks, `GbE/VICTORY` VLAN/UDP + CRC-32, and `ARINC 818` ADVP fiber containers — plus a live **Flip 1 Wire Bit** integrity test on every protocol.
 - **Wire & Power Oscilloscope:** Click any bus to view its live frame slot timeline and physical-layer waveform (Manchester II, STANAG 3910 1M→20M hybrid trace, ±10V Bipolar RZ, differential `CAN-H/CAN-L` with ground-short and missing-120Ω ringing distortion, or S400b/2GFC/GbE optical eye diagram) alongside the `MIL-STD-704` / `MIL-STD-1275` / `ISO 16750` load-shedding bar.
 - **Pluggable Vehicle Pack Architecture:** Add any new vehicle by exporting a declarative pack in `js/vehicles/` and importing it in `js/vehicles/index.js` — zero changes to the shared shell.
+
+## Instruments & Walkthroughs
+
+The **Bus Log** and **Decoder** expose each transfer type; the **Wire & Timing** view pairs the selected frame's waveform with a minor-frame timeline and load meter. The Typhoon and UH-60 teaching packs demonstrate RT-to-RT, BC-to-RT and RT-to-BC transfers, 10 Hz broadcast mode-code 17 synchronisation, and a 32-word maintenance message that can be queued in spare time or sent as an immediate burst. Their 1553-family schedules use 12.5 ms minor frames (80 Hz) grouped into 100 ms major frames (10 Hz).
+
+Four new guided scenarios per platform tour the buses, contrast spare-time loading with an overrun, follow primary-to-backup BC takeover, and show a no-response timeout, alternate-channel retry and stale-signal age. Scenario captions identify the evidence to inspect; select/scope actions take the viewer to the relevant frame.
+
+These vehicle networks and message details are illustrative teaching models, not operational avionics documentation or flight-control guidance.
 
 ## Companion Standalone Repositories
 

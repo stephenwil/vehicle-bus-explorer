@@ -107,6 +107,7 @@ export class BusViewport3D {
     this.busCurves.clear();
     this.labelLayer.innerHTML = '';
     this.selectedNodeId = null;
+    this._focus = null;   // new meshes start unfocused, so a vehicle switch never inherits a dimmed state
 
     // 1. Build 3D vehicle shell
     this.modelData = buildVehicleModel(config.pack.modelType, config.variant.id);
@@ -158,6 +159,7 @@ export class BusViewport3D {
         mat,
         ring,
         ringMat,
+        baseRingOpacity: ringMat.opacity,   // originals, so focus(null) restores exactly
         baseHex: colHex,
         labelEl: el,
         pos: new THREE.Vector3(n.pos[0], n.pos[1], n.pos[2]),
@@ -224,6 +226,7 @@ export class BusViewport3D {
   _addTube(group, curve, colorHex, radius, opacity) {
     const geo = new THREE.TubeGeometry(curve, 18, radius, 6, false);
     const mat = new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity });
+    mat.userData.baseOpacity = opacity;
     group.add(new THREE.Mesh(geo, mat));
   }
 
@@ -268,6 +271,35 @@ export class BusViewport3D {
       const sel = id === nodeId;
       info.mesh.scale.setScalar(sel ? 1.38 : 1.0);
       info.labelEl.classList.toggle('sel', sel);
+    }
+  }
+
+  /**
+   * Dim everything outside `{ nodes, buses }` (node boxes to 0.15, bus groups to 0.1); `null` restores the
+   * original opacities. Literal lists: nodes are judged only against `nodes`, buses only against `buses`
+   * (an omitted list dims every node or bus respectively).
+   */
+  focus(spec) {
+    const has = (a) => Array.isArray(a) && a.length > 0;
+    const active = !!spec && (has(spec.nodes) || has(spec.buses));
+    this._focus = active ? { nodes: [...(spec.nodes || [])], buses: [...(spec.buses || [])] } : null;
+    const litNodes = new Set(this._focus?.nodes);
+    const litBuses = new Set(this._focus?.buses);
+    for (const [id, info] of this.nodeMeshes.entries()) {
+      const dim = active && !litNodes.has(id);
+      info.mat.transparent = dim;
+      info.mat.opacity = dim ? 0.15 : 1;
+      info.mat.needsUpdate = true;
+      info.ringMat.opacity = dim ? 0.15 * info.baseRingOpacity : info.baseRingOpacity;
+      info.labelEl.style.opacity = dim ? '0.25' : '';
+    }
+    for (const [id, grp] of this.busGroups.entries()) {
+      const dim = active && !litBuses.has(id);
+      grp.traverse(o => {
+        if (o.material && o.material.userData.baseOpacity !== undefined) {
+          o.material.opacity = dim ? 0.1 : o.material.userData.baseOpacity;
+        }
+      });
     }
   }
 

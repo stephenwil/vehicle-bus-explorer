@@ -4,7 +4,8 @@
 //   3. Ford Ranger Wildtrak PX2/PX3 (ISO 11898 11-bit HS-CAN1/2/3 + MS-CAN + GWM Gateway Forwarding)
 
 import { registerVehiclePack } from '../core/pack_registry.js';
-import { packU16, clamp, makeStandardAirControls } from './shared.js';
+import { computeWarnings } from '../core/warnings.js';
+import { packU16, clamp, makeStandardAirControls, markDump, dumpDrained, dumpPeakRose, showSilentFrame, silentFrameShown } from './shared.js';
 
 // ── 10. EUROFIGHTER TYPHOON ──────────────────────────────────────────────────
 registerVehiclePack({
@@ -16,6 +17,7 @@ registerVehiclePack({
   modelType: 'typhoon',
   cruiseKt: 520,
   defaultStores: 8,
+  criticalSignals: ['attitude', 'rpm', 'torque', 'fuel'],
   architecture: 'STANAG 3910 (EFAbus 1M LS + 20M Optical Star) · Quad-Redundant 1553B FCS · MIL-STD-1760E SMS · ARINC 429 UCS',
   datalinks: ['MIDS / Link 16', 'STANAG 3910 Optical Star', 'HaveQuick II / Saturn', 'Mode 5 IFF'],
   power: { standard: 'MIL-STD-704E', railLabel: '2× 55 kVA IDGs (115V 400Hz) + 28V DC + APU', unit: 'kVA', capacity: 110, baseLoad: 24, radarDraw: 14 },
@@ -63,15 +65,27 @@ registerVehiclePack({
   ],
   buses: [
     { id: 'efa_atk', name: 'Attack STANAG 3910 (EFAbus)', protocol: 'STANAG3910', layer: 2, redundant: true, nodes: ['ac', 'captor', 'dass', 'mhdd', 'acs'] },
-    { id: 'b1553_fcs', name: 'Quad FCS / EJ200 MIL-STD-1553B', protocol: '1553B', layer: 1, redundant: true, nodes: ['fcc', 'ej200', 'ac'] },
+    { id: 'b1553_fcs', name: 'Quad FCS / EJ200 MIL-STD-1553B', protocol: '1553B', layer: 1, redundant: true, backupBc: 'ac', nodes: ['fcc', 'ej200', 'ac'] },
     { id: 'b1760_sms', name: 'Armament MIL-STD-1760E', protocol: '1760E', layer: 2, redundant: true, nodes: ['acs', 'ac'] },
     { id: 'a429_ucs', name: 'Utilities & Fuel ARINC 429', protocol: 'ARINC429', layer: 1, redundant: false, nodes: ['ucs', 'fcc', 'mhdd'] },
   ],
   messages: [
     {
+      id: 'ty_sync_fcs', name: 'FCS 10 Hz BCAST Sync (MC17)', bus: 'b1553_fcs', src: 'fcc', dst: ['ej200', 'ac'], periodMs: 100, isBroadcast: true,
+      build: () => ({ xfer: 'BCAST', mc: 17, dataWords: [0], summary: 'Major-frame synchronise (mode code 17)' }),
+    },
+    {
+      id: 'ty_sync_efa', name: 'EFAbus 10 Hz BCAST Sync (MC17)', bus: 'efa_atk', src: 'ac', dst: ['captor', 'dass', 'mhdd', 'acs'], periodMs: 100, isBroadcast: true,
+      build: () => ({ xfer: 'BCAST', mc: 17, dataWords: [0], summary: 'Major-frame synchronise (mode code 17)' }),
+    },
+    {
+      id: 'ty_sync_1760', name: 'Stores 10 Hz BCAST Sync (MC17)', bus: 'b1760_sms', src: 'ac', dst: ['acs'], periodMs: 100, isBroadcast: true,
+      build: () => ({ xfer: 'BCAST', mc: 17, dataWords: [0], summary: 'Major-frame synchronise (mode code 17)' }),
+    },
+    {
       id: 'ty_fcs', name: 'Quad FCS Canard / Flaperon Law', bus: 'b1553_fcs', src: 'fcc', dst: ['ej200', 'ac'], periodMs: 90,
       build: (pl) => ({
-        rt: 1, tr: 0, sa: 1, dataWords: [packU16(pl.pitch, 10, 90), packU16(pl.roll, 10, 90), packU16(pl.airspeedKt, 10), 0x4444],
+        rt: 4, tr: 0, sa: 1, xfer: 'BC_RT', dataWords: [packU16(pl.pitch, 10, 90), packU16(pl.roll, 10, 90), packU16(pl.airspeedKt, 10), 0x4444],
         summary: `4-Ch Carefree FCS · Canard Pitch ${pl.pitch}° Roll ${pl.roll}° · ${Math.round(pl.airspeedKt)} kt`,
         signals: {
           attitude: { label: 'Quad FCS Canards', value: pl.pitch, formatted: `4/4 OK (P ${pl.pitch}° R ${pl.roll}°)`, unit: '' },
@@ -82,12 +96,28 @@ registerVehiclePack({
     {
       id: 'ty_ej200', name: '2× EJ200 Thrust / Reheat DECU', bus: 'b1553_fcs', src: 'ej200', dst: ['fcc', 'ac'], periodMs: 115,
       build: (pl) => ({
-        rt: 4, tr: 1, sa: 2, dataWords: [packU16(pl.engineRpm, 10), packU16(pl.torquePct, 10), pl.throttle > 85 ? 0x00FF : 0x0000],
+        rt: 4, tr: 1, sa: 2, xfer: 'RT_BC', dataWords: [packU16(pl.engineRpm, 10), packU16(pl.torquePct, 10), pl.throttle > 85 ? 0x00FF : 0x0000],
         summary: `2× EJ200 N2 ${pl.engineRpm.toFixed(0)}% · ${pl.throttle > 85 ? 'REHEAT ON' : 'DRY MIL'}`,
         signals: {
           rpm: { label: '2× EJ200 N2', value: pl.engineRpm, formatted: `${pl.engineRpm.toFixed(0)}% ${pl.throttle > 85 ? 'AB' : 'MIL'}`, unit: '%' },
           torque: { label: 'Throttle Demand', value: pl.throttle, formatted: `${pl.throttle}%`, unit: '%' },
         },
+      }),
+    },
+    {
+      id: 'ty_fcs_rt_rt', name: 'FCS → EJ200 Thrust Demand (RT-to-RT)', bus: 'b1553_fcs', src: 'fcc', dst: ['ej200'], periodMs: 100,
+      build: (pl) => ({
+        rt: 4, rt2: 1, sa: 3, sa2: 4, xfer: 'RT_RT',
+        dataWords: [packU16(pl.throttle, 10), packU16(pl.torquePct, 10)],
+        summary: `FCS → DECU thrust demand · ${pl.throttle}%`,
+      }),
+    },
+    {
+      id: 'ty_maint_dump', name: 'FCS Maintenance Dump (32 words)', bus: 'b1553_fcs', src: 'fcc', dst: ['ej200'], isEvent: true,
+      build: () => ({
+        rt: 4, tr: 0, sa: 30, xfer: 'BC_RT',
+        dataWords: Array.from({ length: 32 }, (_, i) => (0x1000 + i) & 0xFFFF),
+        summary: 'Aperiodic maintenance dump · 32 data words',
       }),
     },
     {
@@ -114,7 +144,7 @@ registerVehiclePack({
     {
       id: 'ty_1760', name: 'ACS Meteor BVRAAM 1760E Poll', bus: 'b1760_sms', src: 'ac', dst: ['acs'], periodMs: 210,
       build: (pl) => ({
-        station: 14, sa: 12, storeType: 'MBDA Meteor BVRAAM',
+        xfer: 'BC_RT', station: 14, sa: 12, storeType: 'MBDA Meteor BVRAAM',
         headerWord: pl.masterArm ? 0xEF11 : 0xEF00,
         payloadWords: [pl.storesRemaining, packU16(pl.airspeedKt, 10), pl.masterArm ? 0x0001 : 0x0000],
         summary: `Meteor ×${pl.storesRemaining} Ramjet · ${pl.masterArm ? 'MASTER ARM' : 'SAFE'}`,
@@ -153,6 +183,48 @@ registerVehiclePack({
         { title: 'Cut EFAbus Optical Star A', text: 'Optical Star A is severed — watch Wire & Power and the Bus Log: Captor radar and DASS instantaneously switch to Optical Star B ([B])!', tab: 'wire', action: (s) => s.toggleFault('cut_efabus_a', true) },
         { title: 'Sever Optical Star B (Dual Attack Bus Loss)', text: 'With both Attack optical couplers lost, Captor/DASS go STALE on the MHDD — yet Layer 1 Quad FCS 1553B and ARINC 429 Fuel keep flying completely isolated!', tab: 'display', action: (s) => s.toggleFault('cut_efabus_b', true) },
         { title: 'Restore Typhoon Buses', text: 'All EFAbus optical stars and FCS channels restored.', tab: 'controls', action: (s) => s.repairAllFaults() },
+      ],
+    },
+    {
+      id: 'typhoon_bus_tour',
+      name: 'Typhoon Bus Architecture Tour',
+      summary: 'Trace the separated flight-control, attack, stores and utility buses; inspect an RT-to-RT thrust transfer.',
+      steps: [
+        { title: 'Quad FCS / EJ200 Bus', text: 'Addresses, rates and message names are illustrative, built from public sources. The FCS commands the DECU on the redundant 1553B flight-control bus. Select the RT-to-RT thrust-demand transaction to inspect both terminal command words and responses.', evidence: 'Observe the FCS → EJ200 RT-to-RT transfer in the Wire & Timing scope.', tab: 'wire', focus: { buses: ['b1553_fcs'], nodes: ['fcc', 'ej200', 'ac'] }, camera: 'top', waitFor: (s) => s.log.some(f => f.msgId === 'ty_fcs_rt_rt'), waitText: 'Waiting for the next FCS → EJ200 RT-to-RT transfer…', select: { msgId: 'ty_fcs_rt_rt' }, scope: true, expect: (s) => s.selectedFrame?.decoded?.xfer === 'RT_RT' },
+        { title: 'EFAbus Attack Star', text: 'Captor/PIRATE and Praetorian DASS share the dual-speed STANAG 3910 attack network: 1 Mbps low-speed control followed by optical bursts for sensor data.', evidence: 'Look for the radar and DASS nodes on the attack bus; the optical payload is not the flight-control bus.', tab: 'wire', focus: { buses: ['efa_atk'], nodes: ['ac', 'captor', 'dass', 'mhdd'] }, camera: 'iso' },
+        { title: 'MIL-STD-1760 Stores Interface', text: 'The Armament Control System polls the stores interface separately from flight control and the sensor network.', evidence: 'The bus connects the Attack Computer to the stores controller; it is not part of the EFAbus optical star.', tab: 'wire', focus: { buses: ['b1760_sms'], nodes: ['ac', 'acs'] }, camera: 'side' },
+        { title: 'ARINC 429 Utilities', text: 'Fuel and utility words take a separate one-way ARINC 429 path into the flight displays and control computers.', evidence: 'This bus remains distinct from the redundant command/response networks.', tab: 'wire', focus: { buses: ['a429_ucs'], nodes: ['ucs', 'fcc', 'mhdd'] }, camera: 'iso' },
+      ],
+    },
+    {
+      id: 'typhoon_bus_load',
+      name: 'Typhoon Bus Load & Frame Overrun',
+      summary: 'Compare queued maintenance traffic placed in spare time with an immediate burst that exceeds a 12.5 ms minor frame.',
+      steps: [
+        { title: 'Maintenance Dump in Spare Time', text: 'Queue eight aperiodic 32-word transfers with the spare-time policy. The scheduler places them only where the minor-frame table has room.', evidence: 'Check the bus load peak; the spare-time batch completes without overrunning a 12.5 ms frame.', tab: 'wire', focus: { buses: ['b1553_fcs'], nodes: ['fcc', 'ej200'] }, camera: 'top', action: (s) => { markDump(s, 'b1553_fcs'); s.queueAperiodic('b1553_fcs', 'ty_maint_dump', { policy: 'spare', count: 8 }); }, waitFor: (s) => dumpDrained(s, 'b1553_fcs', 'ty_maint_dump'), waitText: 'Waiting for the spare-time dump to drain…', select: { busId: 'b1553_fcs', msgId: 'ty_maint_dump' }, scope: true, expect: (s) => s.getBusTiming('b1553_fcs').overruns === 0 && dumpPeakRose(s, 'b1553_fcs') },
+        { title: 'Immediate Burst Overruns the Frame', text: 'The same dump is now sent as an immediate burst. The scheduler preserves the traffic and carries the next minor-frame start late instead of silently dropping the backlog.', evidence: 'Wait for the overrun marker, then inspect the late frame on the selected bus timeline.', tab: 'wire', action: (s) => s.queueAperiodic('b1553_fcs', 'ty_maint_dump', { policy: 'immediate', count: 24 }), waitFor: (s) => s.getBusTiming('b1553_fcs').overruns > 0, waitText: 'Waiting for the immediate burst to exceed the minor-frame budget…', select: { busId: 'b1553_fcs', msgId: 'ty_maint_dump' }, scope: true, expect: (s) => s.getBusTiming('b1553_fcs').overruns > 0 && s.selectedFrame?.msgId === 'ty_maint_dump' },
+      ],
+    },
+    {
+      id: 'typhoon_bc_takeover',
+      name: 'Typhoon Bus Controller Takeover',
+      summary: 'Follow primary-BC loss, the silent interval, and the backup controller resuming the FCS bus schedule.',
+      steps: [
+        { title: 'Primary FCS BC Fails', text: 'The primary FCS controller stops issuing commands. The simulation pauses during the silent interval so the WARNING can be inspected before takeover.', evidence: 'The caution/warning panel marks the silent BC condition as a WARNING.', tab: 'display', focus: { buses: ['b1553_fcs'], nodes: ['fcc', 'ac', 'ej200'] }, action: (s, app) => { s.toggleFault('bc_fail:b1553_fcs', true); app.setPaused(true); }, expect: (s) => computeWarnings(s).some(w => w.level === 'WARNING' && w.text === `${s.busState.get('b1553_fcs').name} BC SILENT`) },
+        { title: 'Silent Minor Frames on the Timeline', text: 'Still paused, the simulation steps one 12.5 ms minor frame at a time. With no BC issuing commands, no RT may talk, so the FCS bus carries nothing at all.', evidence: 'On the Wire tab, the FCS bus frame timeline reads "frame #N idle": the minor frame since BC FAILED carried no transactions, and the newest frame on this bus (selected in the scope) predates the failure.', tab: 'wire', action: (s, app) => { app.setPaused(true); showSilentFrame(s, 'b1553_fcs'); }, waitFor: (s) => silentFrameShown(s, 'b1553_fcs') || !s.busState.get('b1553_fcs').bcFail || s.busState.get('b1553_fcs').bcFail.tookOver, waitText: 'Waiting for a missed minor frame to close…', select: { busId: 'b1553_fcs' }, scope: true, expect: (s) => silentFrameShown(s, 'b1553_fcs') && s.selectedFrame?.busId === 'b1553_fcs' && s.selectedFrame.ts <= s.busState.get('b1553_fcs').bcFail.atSec },
+        { title: 'Backup Attack Computer Takes Control', text: 'Resume the simulation. After three missed 12.5 ms minor frames, the Attack Computer becomes backup BC and the FCS schedule resumes.', evidence: 'The BC SILENT warning clears and the panel now shows a BACKUP BC CAUTION.', tab: 'display', action: (s, app) => app.setPaused(false), waitFor: (s) => s.busState.get('b1553_fcs').bcFail?.tookOver === true, waitText: 'Waiting for the backup BC to take control…', expect: (s) => s.busState.get('b1553_fcs').activeBc === 'ac' && computeWarnings(s).some(w => w.level === 'CAUTION' && w.text === `${s.busState.get('b1553_fcs').name} BACKUP BC`) },
+        { title: 'Inspect the Takeover Log', text: 'The controller handoff is also recorded as a system event in the Bus Log.', evidence: 'Find the BACKUP BC line showing the Attack Computer took control.', tab: 'log', expect: (s) => s.log.some(f => f.tag === 'BACKUP BC' && /Attack Comp/.test(f.summary)) },
+        { title: 'Restore Primary Control', text: 'Clear the injected BC failure and return the bus to its baseline controller.', tab: 'controls', action: (s) => s.repairAllFaults() },
+      ],
+    },
+    {
+      id: 'typhoon_no_response',
+      name: 'Typhoon Unresponsive EJ200 Terminal',
+      summary: 'Follow a no-response timeout, redundant-channel retry, and stale engine telemetry.',
+      steps: [
+        { title: 'EJ200 Stops Answering', text: 'Inject a no-response condition on the EJ200 RT. The scope shows the 14 µs status timeout, then the controller retries the telemetry poll on Bus B.', evidence: 'Select the retry frame: confirm the no-response gap is 14 µs and the retry channel is B.', tab: 'wire', focus: { buses: ['b1553_fcs'], nodes: ['ej200', 'fcc'] }, action: (s) => s.toggleFault('no_resp:ej200', true), waitFor: (s) => s.log.some(f => f.msgId === 'ty_ej200' && f.isRetry && f.busChannel === 'B'), waitText: 'Waiting for the RT timeout and Bus B retry…', select: { msgId: 'ty_ej200' }, scope: true, expect: (s) => s.selectedFrame?.isRetry && s.selectedFrame.busChannel === 'B' && s.selectedFrame.decoded.gaps.some(g => g.us === 14) },
+        { title: 'Engine Data Ages to STALE', text: 'Repeated polls still receive no RT response. The last valid RPM/thrust value remains visible with an increasing age, then crosses its freshness limit. The FCS canard command is also addressed to the EJ200 terminal (RT 4), so it times out too: the FCS attitude value goes STALE and the panel raises a WARNING.', evidence: 'The engine signal is STALE and its age exceeds the message freshness threshold; the FCS attitude WARNING on the panel comes from the same silent RT.', tab: 'display', waitFor: (s) => s.getSignal('rpm').status === 'STALE', waitText: 'Waiting for the last valid EJ200 value to age…', expect: (s) => s.getSignal('rpm').status === 'STALE' && s.getSignal('rpm').ageMs >= 600 },
+        { title: 'Restore EJ200 Telemetry', text: 'Clear the RT fault and wait for a fresh engine poll to replace the stale value.', tab: 'controls', action: (s) => s.repairAllFaults(), waitFor: (s) => s.getSignal('rpm').status === 'OK', waitText: 'Waiting for a fresh RT response…', expect: (s) => s.getSignal('rpm').status === 'OK' },
       ],
     },
   ],
