@@ -1,8 +1,10 @@
 // Fault catalog: which faults a vehicle configuration offers, and what each fault id targets.
 // Pure module (no engine or DOM access). The engine applies the effects; this module only names them.
 //
-// Generated ids are `<kind>:<busId>` or `<kind>:<nodeId>`. Legacy pack ids (cut_1553_a, can_short, ...)
-// expand onto every bus of the matching protocol, so a vehicle with two 1553B buses loses Bus A on both.
+// Generated ids are `<kind>:<busId>` or `<kind>:<nodeId>`. Legacy pack ids (cut_1553_a, ...) expand onto
+// every bus of the matching protocol, so a vehicle with two 1553B buses loses Bus A on both. Exception
+// (ruling R10): legacy can_short / can_term hit only the vehicle's first CAN bus, as the pack scenarios
+// describe (e.g. Ranger "Short HS-CAN1 … MS-CAN stays unaffected").
 
 export const FAMILY_1553 = ['1553B', '1760E', 'STANAG3910'];
 export const CAN_PROTOCOLS = ['J1939', 'CAN11'];
@@ -23,7 +25,7 @@ const BUS_KINDS = {
 };
 const NODE_KINDS = ['no_resp', 'stub', 'gateway_fail', 'power_off'];
 
-// Legacy (pack-level) ids → [kind, protocols]. Kinds not in BUS_KINDS are engine-internal effects.
+// Legacy (pack-level) ids → [kind, protocols, firstOnly?]. Kinds not in BUS_KINDS are engine-internal effects.
 const LEGACY = {
   cut_1553_a: [['cut_a', ['1553B']]],
   cut_1553_b: [['cut_b', ['1553B']]],
@@ -34,8 +36,8 @@ const LEGACY = {
   fc_sw_b: [['cut_b', ['FC']]],
   as5643_cut1: [['loop_cut', ['AS5643']]],
   as5643_cut2: [['loop_cut', ['AS5643']]],
-  can_short: [['can_short', CAN_PROTOCOLS]],
-  can_term: [['can_term', CAN_PROTOCOLS]],
+  can_short: [['can_short', CAN_PROTOCOLS, true]],
+  can_term: [['can_term', CAN_PROTOCOLS, true]],
   gbe_switch: [['switch_fail', ['GBE']]],
   fiber_cut: [['fiber_cut', ['ARINC818']]],
 };
@@ -75,7 +77,7 @@ export function buildFaultCatalog(config) {
       : `${bus.name}: 1 in ${NOISE_EVERY} transactions gets a bit error.`);
     if (BUS_KINDS.bc_fail.includes(p)) {
       const backup = bus.backupBc ? nodeName(bus.backupBc) : null;
-      add('bc_fail', 'Bus Controller failure', `${bus.name}: BC stops. Bus silent for ${BC_TAKEOVER_MINORS} minor frames, then ${backup ? `backup BC ${backup} takes control` : 'it stays silent (no backup BC)'}.`);
+      add('bc_fail', 'Bus Controller failure', `${bus.name}: the BC function of ${nodeName(busControllerOf(bus, nodes))} stops. Bus silent for ${BC_TAKEOVER_MINORS} minor frames, then ${backup ? `backup BC ${backup} takes control; the old BC's computer still answers as an RT, so its own data flows again once the backup polls it` : 'it stays silent (no backup BC)'}.`);
     }
     add('can_short', 'CAN-H short to GND', `${bus.name}: TEC +16 per frame → Error-Passive (128) → Bus-Off (256).`);
     add('can_term', 'Remove 120Ω terminator', `${bus.name}: reflections give 1 in 3 frames a CRC error.`);
@@ -114,8 +116,9 @@ export function resolveFaultTargets(activeFaults, config) {
   for (const id of activeFaults) {
     const { kind, target } = parseFaultId(id);
     if (target !== null) { out.push([kind, target]); continue; }
-    for (const [k, protos] of LEGACY[id] || []) {
-      for (const b of config.buses || []) if (protos.includes(b.protocol)) out.push([k, b.id]);
+    for (const [k, protos, firstOnly] of LEGACY[id] || []) {
+      const buses = (config.buses || []).filter(b => protos.includes(b.protocol));
+      for (const b of firstOnly ? buses.slice(0, 1) : buses) out.push([k, b.id]);
     }
   }
   return out;

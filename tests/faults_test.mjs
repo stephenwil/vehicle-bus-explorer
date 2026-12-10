@@ -119,13 +119,69 @@ test('can_term frame counter restarts when the fault is cleared and re-applied',
   sim.repairAllFaults();
   for (const bs of sim.busState.values()) assert.ok(!bs.termFrames, `${bs.id} termFrames reset on repair`);
 });
-test('legacy can_short affects every CAN bus; per-bus can_short only its own', () => {
+test('R10: legacy can_short / can_term hit only the first CAN bus; per-bus ids only their own', () => {
   const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('ranger'));
   sim.toggleFault('can_short', true);
-  for (const bs of sim.busState.values()) if (bs.protocol === 'CAN11') assert.equal(bs.shortCanH, true, bs.id);
+  for (const bs of sim.busState.values()) if (bs.protocol === 'CAN11') assert.equal(bs.shortCanH, bs.id === 'hscan1', bs.id);
+  for (let i = 0; i < 40; i++) sim.tick(0.05);
+  assert.equal(sim.busState.get('hscan1').canMode, 'BUS-OFF');
+  assert.equal(sim.busState.get('mscan').canMode, 'ERROR-ACTIVE');
+  sim.repairAllFaults();
+  sim.toggleFault('can_term', true);
+  for (const bs of sim.busState.values()) assert.equal(bs.termAOk, bs.id !== 'hscan1', bs.id);
   sim.repairAllFaults();
   sim.toggleFault('can_short:hscan2', true);
   for (const bs of sim.busState.values()) assert.equal(bs.shortCanH, bs.id === 'hscan2', bs.id);
+});
+test('stub open on the bus BC silences the bus, then the backup BC takes over', () => {
+  const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('uh60'), 'uh60m');
+  const bus = sim.busState.get('b1553_flt');
+  sim.toggleFault(`stub:${bus.bcNode}`, true);
+  assert.ok(sim.log.some(e => e.isSystem && /BC FAILED/.test(e.summary)));
+  const before = bus.txCount, mark = sim.frameSeq;
+  sim.tick(0.03);
+  assert.equal(bus.txCount, before, 'no RT talks without a BC');
+  for (let i = 0; i < 10; i++) sim.tick(0.05);
+  assert.equal(bus.activeBc, 'afcs');
+  assert.ok(bus.txCount > before);
+  const fresh = sim.log.filter(e => e.seq > mark && e.busId === 'b1553_flt');
+  assert.ok(fresh.some(e => e.ok), 'other RTs run under the backup BC');
+  assert.ok(!fresh.some(e => e.ok && e.src === bus.bcNode), 'stubbed MC data never arrives');
+  sim.toggleFault(`stub:${bus.bcNode}`, false);
+  assert.equal(bus.activeBc, bus.bcNode);
+});
+test('backup BC liveness: losing it silences the bus, regaining it takes control again', () => {
+  const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('typhoon'), 'tranche3a');
+  const bus = sim.busState.get(sim.config.buses.find(b => b.backupBc).id);
+  sim.toggleFault(`bc_fail:${bus.id}`, true);
+  for (let i = 0; i < 4; i++) sim.tick(0.05);
+  assert.equal(bus.activeBc, bus.backupBc);
+  sim.toggleFault(`power_off:${bus.backupBc}`, true);
+  assert.equal(bus.activeBc, null);
+  assert.ok(sim.log.some(e => e.isSystem && /BACKUP BC .* lost/.test(e.summary)));
+  const silent = bus.txCount;
+  for (let i = 0; i < 6; i++) sim.tick(0.05);
+  assert.equal(bus.txCount, silent);
+  sim.toggleFault(`power_off:${bus.backupBc}`, false);
+  for (let i = 0; i < 4; i++) sim.tick(0.05);
+  assert.equal(bus.activeBc, bus.backupBc);
+  assert.ok(bus.txCount > silent);
+});
+test('combinations: cut A + cut B, clear B → Bus B active with A still cut; repairAll restores the BC', () => {
+  const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('uh60'), 'uh60m');
+  const bus = sim.busState.get('b1553_flt');
+  sim.toggleFault('cut_a:b1553_flt', true); sim.toggleFault('cut_b:b1553_flt', true);
+  assert.equal(bus.channelAOk || bus.channelBOk, false);
+  sim.toggleFault('cut_b:b1553_flt', false);
+  assert.equal(bus.channelAOk, false); assert.equal(bus.channelBOk, true); assert.equal(bus.activeChannel, 'B');
+  sim.tick(0.05);
+  assert.ok(sim.log.some(e => e.busId === 'b1553_flt' && e.ok && e.busChannel === 'B'));
+  sim.toggleFault('bc_fail:b1553_flt', true);
+  for (let i = 0; i < 4; i++) sim.tick(0.05);
+  assert.equal(bus.activeBc, 'afcs');
+  sim.repairAllFaults();
+  assert.equal(bus.activeBc, bus.bcNode); assert.equal(bus.bcFail, null);
+  assert.equal(bus.activeChannel, 'A');
 });
 test('BC failure without a backup leaves the bus silent', () => {
   const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('typhoon'), 'tranche3a');

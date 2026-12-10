@@ -305,8 +305,11 @@ export class BusSimEngine {
       if (bs.termAOk && !bs.termOpen) bs.termFrames = 0;
       if (!bs.noise) bs.noiseFrames = 0;
       if (wasShort.get(bs.id) && !bs.shortCanH) { bs.tec = 0; bs.rec = 0; bs.canMode = 'ERROR-ACTIVE'; }
-      if (bcFailBuses.has(bs.id) && !bs.bcFail) this._startBcFailure(bs);
-      else if (!bcFailBuses.has(bs.id) && bs.bcFail) { bs.bcFail = null; bs.activeBc = bs.bcNode; }
+      // the primary BC is lost if its BC function fails, or if its stub is open (an RT only talks when commanded)
+      const bcStub = !!bs.bcNode && !!this.nodeState.get(bs.bcNode)?.stubOpen;
+      const bcDown = bcFailBuses.has(bs.id) || bcStub;
+      if (bcDown && !bs.bcFail) this._startBcFailure(bs, bcStub && !bcFailBuses.has(bs.id));
+      else if (!bcDown && bs.bcFail) { bs.bcFail = null; bs.activeBc = bs.bcNode; }
     }
 
     if (this.activeFaults.has('gwm_fail')) {
@@ -322,25 +325,50 @@ export class BusSimEngine {
         if (ns.layer >= 2 && ns.sheddable !== false) ns.shed = true;
       }
     }
+    this._checkBcLiveness();
+  }
+
+  _bcAlive(id) {
+    const n = id ? this.nodeState.get(id) : null;
+    return !!n && n.powered && !n.shed && !n.isolated && !n.stubOpen;
+  }
+
+  // While the primary BC is down: a backup in control that dies leaves the bus silent; a backup that
+  // comes (back) to life takes control after the usual BC_TAKEOVER_MINORS missed minor frames.
+  _checkBcLiveness(atSec = this.simTime) {
+    for (const bs of this.busState.values()) {
+      const f = bs.bcFail;
+      if (!f) continue;
+      const alive = this._bcAlive(bs.backupBc);
+      if (f.tookOver && !alive) {
+        const n = this.nodeState.get(bs.backupBc);
+        f.tookOver = false; bs.activeBc = null;
+        this._pushSystemLog('BC FAIL', `BACKUP BC ${n?.short || n?.name || bs.backupBc} lost: ${bs.name} silent.`, true, atSec);
+      } else if (!f.tookOver && !f.pending && alive) {
+        f.pending = true;
+        f.takeoverSec = this._takeoverSecFrom(atSec);
+      }
+    }
+  }
+
+  _takeoverSecFrom(sec) {
+    const firstMissed = Math.ceil(Math.round(sec * 1e6) / TIMING.MINOR_US);
+    return (firstMissed + BC_TAKEOVER_MINORS) * TIMING.MINOR_US / 1e6;
   }
 
   // BC stops: the bus misses the next BC_TAKEOVER_MINORS minor frames, then a backup BC may take over.
-  _startBcFailure(bs) {
-    const nowUs = Math.round(this.simTime * 1e6);
-    const firstMissed = Math.ceil(nowUs / TIMING.MINOR_US);
-    bs.bcFail = {
-      atSec: this.simTime,
-      takeoverSec: (firstMissed + BC_TAKEOVER_MINORS) * TIMING.MINOR_US / 1e6,
-      pending: true, tookOver: false,
-    };
+  _startBcFailure(bs, byStub = false) {
+    bs.bcFail = { atSec: this.simTime, takeoverSec: this._takeoverSecFrom(this.simTime), pending: true, tookOver: false };
     bs.activeBc = null;
-    this._pushSystemLog('BC FAIL', `BC FAILED: ${bs.name} silent (no Bus Controller is issuing commands).`, true);
+    const n = this.nodeState.get(bs.bcNode);
+    const why = byStub ? `${n?.short || n?.name || bs.bcNode} stub open, its commands never reach the bus` : 'no Bus Controller is issuing commands';
+    this._pushSystemLog('BC FAIL', `BC FAILED: ${bs.name} silent (${why}).`, true);
   }
 
   _bcTakeover(bs, tsSec) {
     bs.bcFail.pending = false;
     const backup = bs.backupBc ? this.nodeState.get(bs.backupBc) : null;
-    if (backup && backup.powered && !backup.shed && !backup.isolated && !backup.stubOpen) {
+    if (backup && this._bcAlive(backup.id)) {
       bs.bcFail.tookOver = true;
       bs.activeBc = backup.id;
       this._pushSystemLog('BACKUP BC', `BACKUP BC ${backup.short || backup.name} TOOK CONTROL after ${BC_TAKEOVER_MINORS} missed minor frames; ${bs.name} schedule resumes.`, false, tsSec);
@@ -417,6 +445,7 @@ export class BusSimEngine {
         if (ns.layer >= 2 && ns.sheddable !== false) ns.shed = !this.plant.apuOn;
       }
     }
+    this._checkBcLiveness(t0);   // shedding (or isolation) may have taken the backup BC away
 
     if (this.activeFaults.has('babbler')) {
       this._babbleAccum += simDt;
