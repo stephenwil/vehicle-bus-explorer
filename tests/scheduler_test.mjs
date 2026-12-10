@@ -70,6 +70,17 @@ test('immediate burst overruns the minor frame and delays the next one', () => {
   const p = out.filter(o => o.msg.id === 'p').map(o => o.tsSec);
   assert.ok(p[1] - p[0] > 0.0125);
 });
+test('overrun carry-over: next frame starts used - 12500 us late, then the grid returns', () => {
+  const s = createBusScheduler({ id: 'x', protocol: '1553B' }, [{ id: 'p', periodMs: 12.5 }], { wireUs: () => 700 });
+  s.enqueue({ id: 'dump' }, { policy: 'immediate', count: 20 });
+  const out = s.collect(0, 0.06);
+  const us = out.filter(o => o.msg.id === 'p').map(o => Math.round(o.tsSec * 1e6));
+  const used = 20 * 710 + 710;                    // burst + p (wire 700 + IMG 10) in frame 1
+  assert.equal(us[0], 0);
+  assert.equal(us[1], 12500 + 20 * 710);          // p follows the burst in frame 1
+  assert.equal(us[2], 12500 + used);              // frame 2 starts used - 12500 late (start(2) - 25000 = used - 12500)
+  assert.equal(us[3], 37500);                     // back on the grid once it fits
+});
 test('sustained overload keeps advancing and counting (Review Focus 4)', () => {
   const s = createBusScheduler({ id: 'x', protocol: '1553B' }, [{ id: 'p', periodMs: 12.5 }], { wireUs: () => 900 });
   for (let i = 0; i < 40; i++) { s.enqueue({ id: 'd' }, { policy: 'immediate', count: 15 }); s.collect(i * 0.0125, (i + 1) * 0.0125); }
@@ -88,8 +99,13 @@ test('switching vehicle resets schedulers, queues and faults (Review Focus 2)', 
   const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('typhoon'), 'tranche3a');
   const b = sim.config.buses[0].id;
   sim.queueAperiodic(b, sim.config.messages.find(m => m.bus === b).id, { policy: 'immediate', count: 50 });
+  sim.queueAperiodic(b, sim.config.messages.find(m => m.bus === b).id, { policy: 'spare', count: 5000 });
+  sim.tick(0.05);
+  assert.ok(sim.getBusTiming(b).spareQueued > 0);
+  const old = [...sim.busState.values()].map(x => x.scheduler);
   sim.toggleFault('cut_1553_a', true);
   sim.loadVehicle(getVehiclePack('uh60'), 'uh60m');
+  assert.ok([...sim.busState.values()].every(x => !old.includes(x.scheduler)));
   assert.equal(sim.activeFaults.size, 0);
   for (const id of sim.busState.keys()) { const t = sim.getBusTiming(id); assert.equal(t.overruns, 0); assert.equal(t.spareQueued, 0); }
 });
