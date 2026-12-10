@@ -74,6 +74,9 @@ const appHandle = {
   },
 };
 
+// Test hook (used by tests/ui_smoke.mjs)
+window.__vbe = { sim, app: appHandle };
+
 function loadActiveVehicle(resetScenario = true) {
   if (resetScenario) stopScenario();
   const pack = getVehiclePack(currentPackId);

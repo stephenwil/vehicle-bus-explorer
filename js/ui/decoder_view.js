@@ -20,6 +20,60 @@ import {
 
 let flipActive = false;
 
+
+const STATUS_FLAGS = [
+  ['messageError', 'Message Error', 'RT saw an invalid word or failed validity checks in the command'],
+  ['instrumentation', 'Instrumentation', 'Reserved; distinguishes status from command words'],
+  ['serviceRequest', 'Service Request', 'RT asks the BC to poll it for service'],
+  ['broadcastReceived', 'Broadcast Received', 'Last command was a broadcast'],
+  ['busy', 'Busy', 'RT cannot move data right now'],
+  ['subsystemFlag', 'Subsystem Flag', 'Attached subsystem reports a fault'],
+  ['dynamicBusControl', 'Dynamic Bus Control Accept', 'RT accepted bus control'],
+  ['terminalFlag', 'Terminal Flag', 'RT reports a terminal fault'],
+];
+
+const XFER_NAMES = {
+  BC_RT: 'BC \u2192 RT (receive)', RT_BC: 'RT \u2192 BC (transmit)', RT_RT: 'RT \u2192 RT',
+  MODE: 'Mode code', BCAST: 'Broadcast (RT address 31)',
+};
+
+// Transfer type, mode code, RT-RT command words, status-bit table. x = any object carrying encode1553 fields.
+function render1553Info(x) {
+  if (!x || !x.xfer) return '';
+  const w2 = (n) => String(n).padStart(2, '0');
+  let rows = `<span>Transfer Type</span><span><b>${x.xfer}</b> \u00b7 ${XFER_NAMES[x.xfer] || x.xfer}</span>`;
+  if (x.modeCode !== null && x.modeCode !== undefined) {
+    rows += `<span>Mode Code</span><span><b>MC${x.modeCode}</b> \u00b7 ${x.modeName}</span>`;
+  }
+  if (x.xfer === 'RT_RT' && x.cmdWord2 !== null && x.cmdWord2 !== undefined) {
+    rows += `<span>Command Word 1 (receive)</span><span class="mono">${hex(x.cmdWord, 4)} \u00b7 RT${w2(x.rt)} RX SA${w2(x.sa)}</span>`;
+    rows += `<span>Command Word 2 (transmit)</span><span class="mono">${hex(x.cmdWord2, 4)} \u00b7 RT${w2(x.rt2)} TX SA${w2(x.sa2)}</span>`;
+  }
+  let statusHtml;
+  if (x.xfer === 'BCAST') {
+    statusHtml = '<div class="note">no status word (broadcast): every RT receives, none may reply, so the BC cannot tell from the bus whether delivery succeeded.</div>';
+  } else if (x.noResponse) {
+    statusHtml = '<div class="note" style="border-left:3px solid #ef4444">no status within 14 \u00b5s: RT did not respond. The BC declares a no-response timeout and may retry on the other bus.</div>';
+  } else if (x.status) {
+    const st = x.status;
+    statusHtml = `<table class="t"><thead><tr><th>Status bit</th><th>State</th><th>Meaning</th></tr></thead><tbody>
+      <tr><td>RT Address</td><td class="mono">${st.rt}</td><td>RT that answered</td></tr>
+      ${STATUS_FLAGS.map(([k, name, why]) => `<tr style="${st[k] ? 'background:rgba(245,158,11,.18);font-weight:600' : 'opacity:.65'}"><td>${name}</td><td>${st[k] ? 'SET' : 'clear'}</td><td>${why}</td></tr>`).join('')}
+    </tbody></table>`;
+  } else {
+    statusHtml = '';
+  }
+  return `<div class="dec-sec"><div class="dec-lbl">1553 Transfer &amp; Status</div><div class="kv">${rows}</div>${statusHtml}</div>`;
+}
+
+const CAN_ERR_WHY = {
+  BIT: 'Bit error: a node read back a different level on the bus than the one it was driving (for example a CAN-H short to ground holds the bus dominant).',
+  STUFF: 'Stuff error: six consecutive bits of the same level appeared where bit stuffing requires a change.',
+  CRC: "CRC error: the receiver's computed CRC-15 did not match the CRC field in the frame (noise or a reflection from a missing terminator corrupted bits).",
+  FORM: 'Form error: a fixed-format field (CRC delimiter, ACK delimiter or EOF) held an illegal level.',
+  ACK: 'ACK error: the transmitter saw no dominant bit in the ACK slot, so no node received the frame.',
+};
+
 export function resetDecoderFlip() {
   flipActive = false;
 }
@@ -71,7 +125,7 @@ export function renderFrameDecoder(container, frame, onRerender) {
     }
   }
 
-  const meta = BUS_META[d.protocol] || { name: d.protocol, color: '#94a3b8' };
+  const meta = d.protocol === 'CAN_ERR' ? { name: 'CAN Error Frame', color: '#ef4444' } : BUS_META[d.protocol] || { name: d.protocol, color: '#94a3b8' };
   const statusPill = d.ok
     ? '<span class="st ok">INTEGRITY PASS</span>'
     : '<span class="st err">INTEGRITY FAIL</span>';
@@ -87,8 +141,8 @@ export function renderFrameDecoder(container, frame, onRerender) {
           <span class="bf bf-sync">SYNC<br><b>HI-LO 3µs</b></span>
           <span class="bf bf-a">RT Addr (5b)<br><b>${cmdBits.slice(0, 5)} (${d.rt})</b></span>
           <span class="bf bf-b">T/R (1b)<br><b>${cmdBits[5]} (${d.tr ? 'TX' : 'RX'})</b></span>
-          <span class="bf bf-c">Subaddr (5b)<br><b>${cmdBits.slice(6, 11)} (${d.sa})</b></span>
-          <span class="bf bf-d">WC (5b)<br><b>${cmdBits.slice(11, 16)} (${d.wc})</b></span>
+          <span class="bf bf-c">${d.modeCode != null ? 'Mode-code indicator (5b)' : 'Subaddr (5b)'}<br><b>${cmdBits.slice(6, 11)}${d.modeCode != null ? '' : ` (${d.sa})`}</b></span>
+          <span class="bf bf-d">${d.modeCode != null ? 'Mode code (5b)' : 'WC (5b)'}<br><b>${cmdBits.slice(11, 16)} (${d.modeCode != null ? d.modeCode : d.wc})</b></span>
           <span class="bf ${d.words[0].parityOk ? 'bf-ok' : 'bf-err'}">P (1b)<br><b>${d.words[0].parity} ${d.words[0].parityOk ? '✓' : '✗'}</b></span>
         </div>
       </div>
@@ -102,6 +156,7 @@ export function renderFrameDecoder(container, frame, onRerender) {
           </tr>`).join('')}
         </tbody>
       </table>`;
+    bodyHtml += render1553Info(d);
 
     if (d.protocol === '1760E') {
       bodyHtml += `
@@ -115,6 +170,29 @@ export function renderFrameDecoder(container, frame, onRerender) {
           </div>
         </div>`;
     }
+  } else if (d.protocol === 'CAN_ERR') {
+    const bitUs = d.wireUs / d.wireBits.length;
+    const lvl = (v) => (v ? 'recessive (1)' : 'dominant (0)');
+    bodyHtml += `
+      <div class="dec-sec">
+        <div class="dec-lbl">CAN Error Frame (${d.passive ? 'Error-Passive' : 'Error-Active'} node)</div>
+        <div class="bit-fields">
+          <span class="bf bf-err">Error flag<br><b>${d.flagBits} bits ${d.passive ? 'passive' : 'active'}</b></span>
+          <span class="bf bf-sync">Flag level<br><b>${lvl(d.wireBits[0])}</b></span>
+          <span class="bf bf-b">Delimiter<br><b>${d.delimiterBits} recessive bits</b></span>
+          <span class="bf bf-a">Error type<br><b>${d.errorType}</b></span>
+        </div>
+        <div class="kv" style="margin-top:8px">
+          <span>Error flag</span><span>${d.passive
+            ? 'Passive flag: 6 recessive bits. Other nodes can overwrite it, so a passive node cannot force everyone to discard the frame.'
+            : 'Active flag: 6 dominant bits. This violates bit stuffing, so every node sees an error and discards the frame.'}</span>
+          <span>Delimiter</span><span>${d.delimiterBits} recessive bits, then 3 bits of intermission before the bus is free</span>
+          <span>Error type</span><span><b>${d.errorType}</b></span>
+          <span>Why it happened</span><span>${CAN_ERR_WHY[d.errorType] || 'Unknown error type.'}</span>
+          <span>Wire time</span><span>${d.wireBits.length} bits \u00d7 ${bitUs.toFixed(2)} \u00b5s = ${d.wireUs.toFixed(1)} \u00b5s</span>
+        </div>
+        <div class="mono" style="margin-top:6px">${d.wireBits.join('')}</div>
+      </div>`;
   } else if (d.protocol === 'STANAG3910') {
     bodyHtml += `
       <div class="dec-sec">
@@ -131,7 +209,7 @@ export function renderFrameDecoder(container, frame, onRerender) {
           <span>Optical Star Coupler</span><span>Dual Star Channel ${d.busChannel} (${d.wireUs.toFixed(1)} µs total)</span>
           <span>CRC-16 (0x1021) Check</span><span style="color:${d.fcsOk ? '#22c55e' : '#ef4444'}">${d.fcsOk ? 'PASS (' + hex(d.fcs, 4) + ')' : 'MISMATCH (rx ' + hex(d.rxFcs, 4) + ' ≠ ' + hex(d.fcs, 4) + ')'}</span>
         </div>
-      </div>`;
+      </div>` + render1553Info(d.xfer ? d : d.lsCmd);
   } else if (d.protocol === 'AS5643') {
     bodyHtml += `
       <div class="dec-sec">

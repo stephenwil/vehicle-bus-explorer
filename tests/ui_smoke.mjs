@@ -114,6 +114,46 @@ try {
     await page.screenshot({ path: path.join(outDir, shot) });
   }
 
+  // 9. Decoder additions: 1553 mode code (MC17 broadcast sync) and CAN error frame
+  await page.goto(`http://127.0.0.1:${port}/?vehicle=uh60`, { waitUntil: 'networkidle' });
+  await page.waitForTimeout(600);
+  await page.evaluate(() => {
+    const sim = window.__vbe.sim;
+    const bus = [...sim.busState.values()].find(b => b.protocol === '1553B');
+    const src = [...sim.nodeState.values()].find(n => n.isController && n.primaryBus === bus.id);
+    const before = sim.frameSeq;
+    sim._transmitMessage({
+      id: 'test_sync', name: 'Broadcast sync', bus: bus.id, src: src.id, dst: [], periodMs: 100,
+      build: () => ({ xfer: 'BCAST', rt: 31, mc: 17, dataWords: [0x0042], summary: 'Sync' }),
+    }, false);
+    sim.selectedFrame = sim.log.find(f => f.msgId === 'test_sync');
+    if (!sim.selectedFrame) throw new Error('test frame not logged (frameSeq ' + before + ')');
+  });
+  await page.click('#tabs button[data-tab="decoder"]');
+  await page.waitForTimeout(300);
+  const decTxt = await page.innerText('#decoderBox');
+  for (const want of ['Synchronise (with data word)', 'no status word (broadcast)']) {
+    if (!decTxt.includes(want)) throw new Error(`MC17 decoder missing "${want}"`);
+  }
+  await page.screenshot({ path: path.join(outDir, 'qa_decoder_mc17.png') });
+
+  await page.goto(`http://127.0.0.1:${port}/?vehicle=hmmwv`, { waitUntil: 'networkidle' });
+  await page.waitForTimeout(500);
+  await page.evaluate(() => window.__vbe.sim.toggleFault('can_short', true));
+  await page.waitForTimeout(1500);
+  await page.click('#tabs button[data-tab="log"]');
+  await page.waitForTimeout(300);
+  await page.evaluate(() => {
+    const sim = window.__vbe.sim;
+    const f = sim.log.find(x => x.isCanError);
+    if (!f) throw new Error('no CAN error frame logged under can_short');
+    document.querySelector(`#logBody button[data-dec="${f.seq}"]`).click();
+  });
+  await page.waitForTimeout(300);
+  const canTxt = await page.innerText('#decoderBox');
+  if (!canTxt.includes('Error flag')) throw new Error('CAN error decoder missing "Error flag"');
+  await page.screenshot({ path: path.join(outDir, 'qa_decoder_canerr.png') });
+
   console.log('UI SMOKE COMPLETE. Console/Page errors:', errs.length);
   if (errs.length) {
     for (const e of errs) console.error('  ✗', e);
