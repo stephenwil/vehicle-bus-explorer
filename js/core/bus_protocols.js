@@ -265,16 +265,49 @@ export function canBitDestuff(stuffedBits) {
 }
 
 // ── 1. MIL-STD-1553B Codec ───────────────────────────────────────────────────
+export const MODE_CODES = {
+  0: 'Dynamic bus control', 1: 'Synchronise', 2: 'Transmit status word', 3: 'Initiate self-test',
+  4: 'Transmitter shutdown', 5: 'Override transmitter shutdown', 6: 'Inhibit terminal flag',
+  7: 'Override inhibit terminal flag', 8: 'Reset remote terminal', 16: 'Transmit vector word',
+  17: 'Synchronise (with data word)', 18: 'Transmit last command', 19: 'Transmit BIT word',
+  20: 'Selected transmitter shutdown', 21: 'Override selected transmitter shutdown',
+};
+
+export function decode1553Status(sts16) {
+  const w = sts16 & 0xFFFF;
+  return {
+    rt: (w >> 11) & 31,
+    messageError: !!(w & 0x400), instrumentation: !!(w & 0x200), serviceRequest: !!(w & 0x100),
+    broadcastReceived: !!(w & 0x10), busy: !!(w & 0x8), subsystemFlag: !!(w & 0x4),
+    dynamicBusControl: !!(w & 0x2), terminalFlag: !!(w & 0x1),
+  };
+}
+
 export function encode1553({
   rt = 1, tr = 1, sa = 1, dataWords = [0x0000], busChannel = 'A',
   statusFlags = 0, corruptWordIdx = -1, corruptBitIdx = -1,
+  xfer = null, mc = null, rt2 = null, sa2 = null, noResponse = false,
 }) {
-  const wc = dataWords.length & 31;
-  const cmd16 = ((rt & 31) << 11) | ((tr & 1) << 10) | ((sa & 31) << 5) | wc;
-  const sts16 = ((rt & 31) << 11) | (statusFlags & 0x7FF);
+  if (!xfer) xfer = mc !== null ? 'MODE' : (tr ? 'RT_BC' : 'BC_RT');
+  const isMode = mc !== null && (xfer === 'MODE' || xfer === 'BCAST');
+  if (xfer === 'BCAST') rt = 31;
+  // Mode codes >= 16 carry one data word; the command's WC field holds the mode code itself.
+  const data = isMode ? (mc >= 16 ? dataWords.slice(0, 1) : []) : dataWords;
+  const wc = data.length;
+  if (xfer === 'MODE') tr = (mc === 17 || mc === 20 || mc === 21) ? 0 : 1;
+  else if (xfer === 'BC_RT' || xfer === 'RT_RT' || xfer === 'BCAST') tr = 0;
+  else if (xfer === 'RT_BC') tr = 1;
+  const wcField = isMode ? (mc & 31) : (wc & 31);
+  const saField = isMode ? (sa === 31 ? 31 : 0) : (sa & 31);
+  const cmd16 = ((rt & 31) << 11) | ((tr & 1) << 10) | ((saField & 31) << 5) | wcField;
+  const rtTx = (rt2 ?? rt) & 31;
+  const cmd2 = xfer === 'RT_RT' ? ((rtTx << 11) | (1 << 10) | (((sa2 ?? 1) & 31) << 5) | (wc & 31)) : null;
+  const sts16 = ((xfer === 'RT_RT' ? rtTx : (rt & 31)) << 11) | (statusFlags & 0x7FF);
+  const stsRx16 = ((rt & 31) << 11) | (statusFlags & 0x7FF);
 
   const words = [];
-  const makeWord = (type, w16, idx) => {
+  const makeWord = (type, w16) => {
+    const idx = words.length;
     let val = w16 & 0xFFFF;
     let p = oddParity(val, 16);
     let flipped = false;
@@ -284,29 +317,65 @@ export function encode1553({
       flipped = true;
     }
     const parityOk = (p === oddParity(val, 16));
-    return {
+    words.push({
       type, sync: type === 'DATA' ? 'LO-HI (3µs)' : 'HI-LO (3µs)',
       word16: val, parity: p, parityOk, flipped, hex: hex(val, 4), bits: bin(val, 16),
-    };
+    });
+  };
+  const gaps = [];
+  const gap = (us, label) => gaps.push({ afterWord: words.length - 1, us, label });
+  const respond = () => {
+    if (noResponse) gap(14, 'No-response timeout');
+    else { gap(8, 'RT response gap'); makeWord('STS', sts16); }
   };
 
-  words.push(makeWord('CMD', cmd16, 0));
-  if (tr === 0) {
-    dataWords.forEach((dw, i) => words.push(makeWord('DATA', dw, i + 1)));
-    words.push(makeWord('STS', sts16, dataWords.length + 1));
-  } else {
-    words.push(makeWord('STS', sts16, 1));
-    dataWords.forEach((dw, i) => words.push(makeWord('DATA', dw, i + 2)));
+  makeWord('CMD', cmd16);
+  if (cmd2 !== null) makeWord('CMD', cmd2);
+  if (xfer === 'BCAST') {
+    data.forEach(dw => makeWord('DATA', dw));
+  } else if (xfer === 'RT_RT') {
+    respond();
+    if (!noResponse) {
+      data.forEach(dw => makeWord('DATA', dw));
+      gap(8, 'RT response gap'); makeWord('STS', stsRx16);
+    }
+  } else if (tr === 0) { // BC_RT and receive-type mode codes: BC sends data, RT answers
+    data.forEach(dw => makeWord('DATA', dw));
+    respond();
+  } else { // RT_BC and transmit-type mode codes: RT answers with status, then data
+    respond();
+    if (!noResponse) data.forEach(dw => makeWord('DATA', dw));
   }
 
   const allParityOk = words.every(w => w.parityOk);
-  const wireUs = words.length * 20 + 8;
+  const wireUs = words.length * 20 + gaps.reduce((a, g) => a + g.us, 0);
+  const status = (xfer === 'BCAST' || noResponse) ? null : decode1553Status(sts16);
+  const modeName = isMode ? (MODE_CODES[mc] || `Reserved mode code ${mc}`) : null;
+  const pad = n => String(n).padStart(2, '0');
+  const label = xfer === 'RT_RT'
+    ? `RT${pad(rt)} RX SA${pad(sa)} ← RT${pad(rtTx)} TX SA${pad(sa2 ?? 1)} (${wc}W) [${busChannel}]`
+    : isMode
+      ? `RT${pad(rt)} MODE ${mc} ${modeName}${xfer === 'BCAST' ? ' (bcast)' : ''} [${busChannel}]`
+      : `RT${pad(rt)} ${xfer === 'BCAST' ? 'BCAST RX' : (tr ? 'TX' : 'RX')} SA${pad(sa)} (${wc}W) [${busChannel}]`;
 
   return {
     protocol: '1553B', busChannel, rt: rt & 31, tr: tr & 1, sa: sa & 31,
-    wc: dataWords.length, cmdWord: cmd16, statusWord: sts16, words,
-    parityOk: allParityOk, ok: allParityOk && !(statusFlags & 0x400), wireUs,
-    headerLabel: `RT${String(rt).padStart(2, '0')} ${tr ? 'TX' : 'RX'} SA${String(sa).padStart(2, '0')} (${dataWords.length}W) [${busChannel}]`,
+    wc, cmdWord: cmd16, statusWord: sts16, words,
+    xfer, modeCode: isMode ? mc : null, modeName, cmdWord2: cmd2,
+    rt2: xfer === 'RT_RT' ? rtTx : null, sa2: xfer === 'RT_RT' ? (sa2 ?? 1) & 31 : null,
+    status, noResponse: !!noResponse, gaps,
+    parityOk: allParityOk, ok: allParityOk && !noResponse && !(statusFlags & 0x400), wireUs,
+    headerLabel: noResponse ? `${label} NO RESPONSE` : label,
+  };
+}
+
+// CAN error frame: 6-bit error flag (dominant if error-active, recessive if error-passive) + 8 recessive delimiter bits.
+export function encodeCanErrorFrame({ errorType = 'BIT', passive = false, bitrate = 500_000 }) {
+  const wireBits = [...Array(6).fill(passive ? 1 : 0), ...Array(8).fill(1)];
+  return {
+    protocol: 'CAN_ERR', errorType, passive, wireBits, flagBits: 6, delimiterBits: 8,
+    wireUs: wireBits.length * (1e6 / bitrate),
+    headerLabel: `${passive ? 'PASSIVE' : 'ACTIVE'} ERROR FRAME (${errorType})`,
   };
 }
 

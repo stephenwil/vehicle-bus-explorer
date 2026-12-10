@@ -7,6 +7,7 @@
 import {
   BUS_META,
   encode1553,
+  encodeCanErrorFrame,
   encodeArinc429,
   encodeJ1939,
   encodeCan11,
@@ -483,6 +484,7 @@ export class BusSimEngine {
       decoded = encode1553({
         rt: built.rt ?? srcNode.rt ?? 1, tr: built.tr ?? 1, sa: built.sa ?? 1,
         dataWords: built.dataWords || [0], busChannel: bs.activeChannel,
+        xfer: built.xfer ?? null, mc: built.mc ?? null, rt2: built.rt2 ?? null, sa2: built.sa2 ?? null,
         corruptWordIdx: corruptError ? 1 : -1, corruptBitIdx: corruptError ? 5 : -1,
       });
     } else if (bs.protocol === 'ARINC429') {
@@ -575,6 +577,7 @@ export class BusSimEngine {
     let isFailover = false;
     let corruptError = false;
     let errReason = '';
+    let canErrType = null;
 
     if (bs.protocol === '1553B' || bs.protocol === '1760E' || bs.protocol === 'STANAG3910') {
       if (!bs.channelAOk && !bs.channelBOk) {
@@ -612,11 +615,11 @@ export class BusSimEngine {
         } else if (bs.tec >= 128) {
           bs.canMode = 'ERROR-PASSIVE';
         }
-        corruptError = true;
+        corruptError = true; canErrType = 'BIT';
         errReason = `CAN-H short (TEC=${bs.tec} ${bs.canMode})`;
       } else if (!bs.termAOk && (this.frameSeq % 3 === 0)) {
         bs.tec = Math.min(144, bs.tec + 8);
-        corruptError = true;
+        corruptError = true; canErrType = 'CRC';
         errReason = `Missing 120Ω terminator reflection (CRC error, TEC=${bs.tec})`;
       } else {
         if (bs.tec > 0) bs.tec = Math.max(0, bs.tec - 1);
@@ -675,6 +678,19 @@ export class BusSimEngine {
       decoded, signals: built.signals || {}, wireUs: decoded.wireUs,
     };
     this._recordLog(entry, bs, spawnVisuals);
+
+    if (canErrType) {
+      const errDecoded = encodeCanErrorFrame({ errorType: canErrType, passive: bs.canMode === 'ERROR-PASSIVE', bitrate: bs.bitrate || 500_000 });
+      this._recordLog({
+        seq: ++this.frameSeq, ts: tsSec, busId: bs.id, protocol: bs.protocol, busChannel: bs.activeChannel,
+        msgId: `${msg.id}_ERR`, msgName: `Error frame (${canErrType})`, src: msg.src, dst: ['ALL'],
+        ok: false, isError: true, isCanError: true, isFailover: false, isGateway: isGatewayCopy,
+        errReason, headerLabel: errDecoded.headerLabel,
+        summary: `${errDecoded.passive ? 'Passive' : 'Active'} error flag after ${msg.name}: ${errReason}`,
+        decoded: errDecoded, signals: {}, wireUs: errDecoded.wireUs,
+      }, bs, spawnVisuals);
+      bs.lastFrame = entry; // keep the decoder pointed at the data frame
+    }
 
     // Gateway forwarding (Layer 1->3 GbE/FC OR Automotive GWM HS-CAN1->HS-CAN3)
     if (ok && msg.gatewayForward && !isGatewayCopy) {
