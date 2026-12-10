@@ -199,6 +199,14 @@ table.t .d { font-family: var(--sans); color: var(--ink2); font-size: 11px; }
 .bus-slots { display: flex; gap: 2px; height: 10px; margin: 5px 0 4px; align-items: center; }
 .bus-slots i { flex: 1; max-width: 12px; height: 10px; border-radius: 2px; display: block; }
 .bus-meta { display: flex; justify-content: space-between; font: 10px var(--mono); color: var(--ink3); }
+.load-row { display: flex; align-items: center; gap: 8px; margin-top: 5px; font-size: 10px; }
+.load-row .mono { font-family: var(--mono); color: var(--ink2); white-space: nowrap; }
+.load-row small { color: var(--ink3); }
+.load-track { position: relative; flex: 1; height: 8px; background: #09111f; border: 1px solid #1e2f4d; border-radius: 99px; overflow: hidden; }
+.load-fill { height: 100%; }
+.load-peak { position: absolute; top: 0; bottom: 0; width: 2px; background: #e2e8f0; opacity: .75; }
+.ovr { color: #ef4444; } .spare { color: #fbbf24; }
+.scope-ctl .b { padding: 2px 8px; margin-left: 3px; }
 .pwr-track { height: 10px; background: #09111f; border: 1px solid #1e2f4d; border-radius: 99px; overflow: hidden; margin-top: 7px; }
 .pwr-fill { height: 100%; transition: width .2s; }
 .pwr-warn { margin-top: 7px; padding: 6px 8px; border-radius: 5px; background: rgba(239, 68, 68, 0.16); border: 1px solid rgba(239, 68, 68, 0.45); color: #fecaca; font-size: 11px; }
@@ -335,8 +343,21 @@ canvas.panel-cv { width: 100%; height: auto; display: block; border-radius: 6px;
             <div id="wireBusList"></div>
           </div>
           <div class="card">
-            <h3>Physical Layer Oscilloscope</h3>
-            <canvas id="scopeCanvas" class="panel-cv" width="440" height="145"></canvas>
+            <h3>Frame Timeline (click a box to scope that frame)</h3>
+            <canvas id="timelineCanvas" class="panel-cv" width="440" height="84"></canvas>
+          </div>
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+              <h3 style="margin:0">Scope &amp; Logic Analyser</h3>
+              <span class="scope-ctl">
+                <button id="scopeLeft" class="b" type="button" title="Pan left">◀</button>
+                <button id="scopeRight" class="b" type="button" title="Pan right">▶</button>
+                <button id="scopeZoomOut" class="b" type="button" title="Zoom out">−</button>
+                <button id="scopeZoomIn" class="b" type="button" title="Zoom in">+</button>
+              </span>
+            </div>
+            <canvas id="scopeCanvas" class="panel-cv" width="440" height="160"></canvas>
+            <canvas id="logicCanvas" class="panel-cv" width="440" height="100" style="margin-top:6px"></canvas>
           </div>
           <div class="card">
             <h3>Power Rail SWaP-C Monitor</h3>

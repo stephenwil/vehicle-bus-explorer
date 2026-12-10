@@ -8,7 +8,7 @@ import { getVehiclePack, listVehiclePacks } from '../vehicles/index.js';
 import { BusViewport3D } from '../scene/viewport.js';
 import { renderCrewDisplay } from './display_canvas.js';
 import { renderFrameDecoder, resetDecoderFlip } from './decoder_view.js';
-import { renderWireAndTiming } from './wire_scope.js';
+import { renderWireAndTiming, scopeZoom, scopePan } from './wire_scope.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -233,10 +233,21 @@ function renderBusLog(force = false) {
       <td class="mono">${f.src}→${(f.dst[0] || 'ALL')}</td>
       <td class="mono">${f.headerLabel}</td>
       <td class="d">${f.summary}</td>
-      <td><button class="dec-btn" data-dec="${f.seq}" type="button">Decode</button></td>
+      <td><button class="dec-btn" data-dec="${f.seq}" type="button">Decode</button> <button class="dec-btn" data-scope="${f.seq}" type="button">Scope</button></td>
     </tr>`;
   }).join('');
 
+  $('logBody').querySelectorAll('button[data-scope]').forEach(btn => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const found = sim.log.find(x => x.seq === Number(btn.dataset.scope));
+      if (found) {
+        sim.selectedFrame = found;
+        selectedBusId = found.busId;
+        showTab('wire');
+      }
+    };
+  });
   $('logBody').querySelectorAll('button[data-dec]').forEach(btn => {
     btn.onclick = (e) => {
       e.stopPropagation();
@@ -251,6 +262,9 @@ function renderBusLog(force = false) {
   });
 }
 
+const scopeCtl = { scopeZoomIn: () => scopeZoom(2), scopeZoomOut: () => scopeZoom(0.5), scopeLeft: () => scopePan(-0.5), scopeRight: () => scopePan(0.5) };
+for (const [id, fn] of Object.entries(scopeCtl)) $(id).onclick = () => { fn(); renderWire(); };
+
 // ── Decoder Pane ─────────────────────────────────────────────────────────────
 function renderDecoder() {
   renderFrameDecoder($('decoderBox'), sim.selectedFrame, renderDecoder);
@@ -258,8 +272,12 @@ function renderDecoder() {
 
 // ── Wire & Timing Pane ───────────────────────────────────────────────────────
 function renderWire() {
-  renderWireAndTiming($('wireBusList'), $('scopeCanvas'), $('powerBox'), sim, selectedBusId, (busId) => {
+  renderWireAndTiming($('wireBusList'), $('timelineCanvas'), $('scopeCanvas'), $('logicCanvas'), $('powerBox'), sim, selectedBusId, (busId) => {
     selectedBusId = busId;
+    renderWire();
+  }, (frame) => {
+    sim.selectedFrame = frame;
+    selectedBusId = frame.busId;
     renderWire();
   });
 }

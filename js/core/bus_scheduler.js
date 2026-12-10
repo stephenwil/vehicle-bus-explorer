@@ -130,7 +130,7 @@ class BusScheduler {
       let t = start;
       const place = (msg, i, wire) => {
         this._push(i, t, 0, { msg, wire, f: n });
-        rec.txs.push({ name: msg.name || msg.id, startUs: t - start, durUs: wire });
+        rec.txs.push({ name: msg.name || msg.id, msgId: msg.id, tsSec: t / 1e6, startUs: t - start, durUs: wire });
         t += wire + IMG_US;
       };
       // one immediate burst (one enqueue call) per minor frame; later bursts wait for the following frames
@@ -279,7 +279,7 @@ class BusScheduler {
     const dur = this._w(ev), m = this._m(ev);
     const gap = this.kind === 'tdma' ? TIMING.TDMA_GAP_US : 0;
     rec.usedUs += dur + gap;
-    rec.txs.push({ name: m.name || m.id, startUs: ev.startUs - f * this.frameUs, durUs: dur });
+    rec.txs.push({ name: m.name || m.id, msgId: m.id, tsSec: ev.startUs / 1e6, startUs: ev.startUs - f * this.frameUs, durUs: dur });
   }
 
   _record(usedUs, txs) {

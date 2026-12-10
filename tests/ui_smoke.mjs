@@ -88,6 +88,32 @@ try {
 
   if (!(await page.isHidden('#btnStores'))) throw new Error('Stores button should be hidden on vehicles without stores');
 
+  // 8. Scope button on a Bus Log row opens the Wire tab with a populated logic analyser (1553 and CAN)
+  for (const [url, shot] of [
+    ['?vehicle=typhoon&variant=tranche4_ecrs', 'qa_scope_1553.png'],
+    ['?vehicle=ranger&variant=px3_wildtrak', 'qa_scope_can.png'],
+  ]) {
+    await page.goto(`http://127.0.0.1:${port}/${url}`, { waitUntil: 'networkidle' });
+    await page.waitForTimeout(1500);
+    await page.click('#tabs button[data-tab="log"]');
+    await page.waitForTimeout(300);
+    await page.click('#logBody tr[data-seq] button[data-scope]');
+    await page.waitForTimeout(500);
+    if (await page.isHidden('#pane-wire')) throw new Error(`Scope button did not open the Wire tab (${url})`);
+    const info = await page.evaluate(() => {
+      const c = document.getElementById('logicCanvas');
+      const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+      const bg = [d[0], d[1], d[2]];
+      let diff = 0;
+      for (let i = 0; i < d.length; i += 4) if (Math.abs(d[i] - bg[0]) + Math.abs(d[i + 1] - bg[1]) + Math.abs(d[i + 2] - bg[2]) > 30) diff++;
+      return diff;
+    });
+    if (info < 200) throw new Error(`#logicCanvas looks blank (${info} px differ) for ${url}`);
+    await page.evaluate(() => document.getElementById('logicCanvas').scrollIntoView({ block: 'end' }));
+    await page.waitForTimeout(200);
+    await page.screenshot({ path: path.join(outDir, shot) });
+  }
+
   console.log('UI SMOKE COMPLETE. Console/Page errors:', errs.length);
   if (errs.length) {
     for (const e of errs) console.error('  ✗', e);

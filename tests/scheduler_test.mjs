@@ -32,6 +32,13 @@ test('can_arb: simultaneous frames go out lowest-ID first and later ones carry q
   assert.deepEqual(out.map(o => o.msg.id), ['lo', 'hi']);
   assert.equal(out[1].latencyUs, 230);
 });
+test('closed-frame transaction records carry msgId and absolute tsSec (timeline click-through)', () => {
+  const s = createBusScheduler({ id: 'c', protocol: 'CAN11' }, [{ id: 'm', periodMs: 10, canId: 0x100 }], { wireUs: () => 230 });
+  const out = s.collect(0, 0.025);
+  const tx = s.stats().current[0];
+  assert.equal(tx.msgId, 'm');
+  assert.ok(out.some(o => o.tsSec === tx.tsSec), 'tx.tsSec matches a collected send time');
+});
 test('tdma: AS5643 messages repeat at fixed offsets each 10 ms STOF frame', () => {
   const s = createBusScheduler({ id: 'v', protocol: 'AS5643' }, [{ id: 'm1', periodMs: 10 }, { id: 'm2', periodMs: 10 }], { wireUs: () => 50 });
   const out = s.collect(0, 0.02);
