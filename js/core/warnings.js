@@ -84,6 +84,7 @@ export function computeWarnings(sim) {
   for (const bs of sim.busState.values()) {
     const c = busCondition(bs);
     if (c.failed) add('WARNING', `${bs.name} FAILED`, bs.id);
+    if (c.silent) add('WARNING', `${bs.name} BC SILENT`, bs.id);
     if (c.onBackup) add('CAUTION', `${bs.name} ON BACKUP`, bs.id);
     if (c.backupBc) add('CAUTION', `${bs.name} BACKUP BC`, bs.id);
     const t = sim.getBusTiming(bs.id);

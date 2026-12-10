@@ -26,7 +26,7 @@ function test(name, fn) {
   console.log(`  ✓ ${name}`);
 }
 
-console.log('Running Vehicle Bus Explorer v2.2.0 Core Test Suite...\n');
+console.log('Running Vehicle Bus Explorer v2.3.0 Core Test Suite...\n');
 
 // ── 1. All 10 Protocol Codecs ────────────────────────────────────────────────
 test('MIL-STD-1553B encodes valid odd-parity words & catches single-bit flip', () => {
@@ -152,6 +152,38 @@ test('All 12 vehicle packs and all 44 variants load, transmit, and populate sign
     }
   }
   assert.equal(totalVariants, 44, `Expected 44 variants across 12 platforms, got ${totalVariants}`);
+});
+
+test('Typhoon and UH-60 1553-family buses broadcast MC17 and expose aperiodic 32-word dumps', () => {
+  const sim = new BusSimEngine();
+  for (const [packId, variantId] of [
+    ['typhoon', 'tranche3a'], ['typhoon', 'tranche4_ecrs'],
+    ['uh60', 'uh60m'], ['uh60', 'mh60m_dap'],
+  ]) {
+    sim.loadVehicle(getVehiclePack(packId), variantId);
+    const familyBuses = sim.config.buses.filter(b => ['1553B', '1760E', 'STANAG3910'].includes(b.protocol));
+    for (const bus of familyBuses) {
+      const sync = sim.config.messages.find(m => m.bus === bus.id && m.name.includes('10 Hz BCAST Sync'));
+      assert.ok(sync, `${packId}/${variantId}/${bus.id} has a 10 Hz sync message`);
+      assert.equal(sync.periodMs, 100);
+      const frame = sim.log.find(f => f.msgId === sync.id);
+      const decoded = frame?.decoded?.lsCmd || frame?.decoded;
+      assert.equal(decoded?.xfer, 'BCAST', `${bus.id} sync uses broadcast transfer`);
+      assert.equal(decoded?.modeCode, 17, `${bus.id} sync uses mode code 17`);
+    }
+
+    const transfer = sim.config.messages.find(m => m.id === `${packId === 'typhoon' ? 'ty_fcs_rt_rt' : 'uh60_afcs_fadec'}`);
+    assert.ok(transfer, `${packId} has an RT-to-RT transfer`);
+    assert.equal(sim.log.find(f => f.msgId === transfer.id)?.decoded?.xfer, 'RT_RT');
+
+    const dump = sim.config.messages.find(m => m.id === `${packId === 'typhoon' ? 'ty_maint_dump' : 'uh60_maint_dump'}`);
+    assert.equal(dump?.isEvent, true);
+    assert.equal(dump?.build(sim.plant).dataWords.length, 32);
+    assert.ok(!sim.log.some(f => f.msgId === dump.id), `${dump.id} is not sent periodically`);
+    assert.equal(sim.queueAperiodic(dump.bus, dump.id, { policy: 'spare' }), true);
+    sim.tick(0.05);
+    assert.ok(sim.log.some(f => f.msgId === dump.id), `${dump.id} is sent after being queued`);
+  }
 });
 
 // ── 3. Dynamic Variant Hot-Swap Deltas ───────────────────────────────────────

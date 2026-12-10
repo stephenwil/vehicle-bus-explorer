@@ -242,6 +242,49 @@ try {
   }
   if (!Object.values(fr.restored.nodes).every(o => o === 1) || !allTubes(fr.restored.buses, o => o !== 0.1 && o !== 0.15)) throw new Error('focus(null) did not restore nodes and buses');
 
+  // 8e. Task 11 scenario evidence: a carried-over FCS frame and the UH-60 backup BC caution
+  await page.goto(`http://127.0.0.1:${port}/?vehicle=typhoon&variant=tranche3a&scenario=typhoon_bus_load`, { waitUntil: 'networkidle' });
+  await page.waitForFunction(() => !document.querySelector('#btnScenNext').disabled);
+  await page.evaluate(() => {
+    const sim = window.__vbe.sim;
+    if (sim.getBusTiming('b1553_fcs').overruns !== 0) throw new Error('spare-time dump unexpectedly overran');
+  });
+  await page.click('#btnScenNext');
+  await page.waitForFunction(() => !document.querySelector('#btnScenNext').disabled, { timeout: 5000 });
+  const overrunEvidence = await page.evaluate(() => ({
+    overruns: window.__vbe.sim.getBusTiming('b1553_fcs').overruns,
+    selected: window.__vbe.sim.selectedFrame?.msgId,
+    tab: document.querySelector('#pane-wire').classList.contains('on'),
+    timeline: (() => {
+      const canvas = document.getElementById('timelineCanvas');
+      const hit = canvas._hits.find(h => h.tx.msgId === 'ty_maint_dump' && h.tx.startUs > 12500);
+      if (!hit) return null;
+      const spanUs = canvas._busy.current.reduce((end, tx) => Math.max(end, tx.startUs + tx.durUs), 12500);
+      const expectedWidth = Math.max(4, hit.tx.durUs / spanUs * (canvas.width - 12));
+      return Math.abs(hit.w - expectedWidth) < 1;
+    })(),
+  }));
+  if (!(overrunEvidence.overruns > 0 && overrunEvidence.selected === 'ty_maint_dump' && overrunEvidence.tab && overrunEvidence.timeline)) {
+    throw new Error('Typhoon overrun scenario did not select the dump on the Wire tab: ' + JSON.stringify(overrunEvidence));
+  }
+  await page.screenshot({ path: path.join(outDir, 'qa_typhoon_overrun.png') });
+
+  await page.goto(`http://127.0.0.1:${port}/?vehicle=uh60&variant=uh60m&scenario=uh60_bc_takeover`, { waitUntil: 'networkidle' });
+  await page.waitForFunction(() => window.__vbe.sim.paused && !window.__vbe.sim.busState.get('b1553_flt').bcFail?.tookOver, { timeout: 5000 });
+  await page.waitForFunction(() => document.querySelector('#cwPanel').innerText.includes('BC SILENT'));
+  if (!(await page.innerText('#cwPanel')).includes('WARNING')) throw new Error('BC silent state did not render as a WARNING');
+  await page.click('#btnScenNext');
+  await page.waitForFunction(() => window.__vbe.sim.busState.get('b1553_flt').bcFail?.tookOver === true, { timeout: 5000 });
+  await page.waitForFunction(() => document.querySelector('#cwPanel').innerText.includes('BACKUP BC'));
+  const takeoverEvidence = await page.evaluate(() => ({
+    controller: window.__vbe.sim.busState.get('b1553_flt').activeBc,
+    panel: document.querySelector('#cwPanel').innerText,
+  }));
+  if (takeoverEvidence.controller !== 'afcs' || !takeoverEvidence.panel.includes('BACKUP BC')) {
+    throw new Error('UH-60 takeover scenario did not show the backup BC caution: ' + JSON.stringify(takeoverEvidence));
+  }
+  await page.screenshot({ path: path.join(outDir, 'qa_uh60_bc_takeover.png') });
+
   // 9. Decoder additions: 1553 mode code (MC17 broadcast sync) and CAN error frame
   await page.goto(`http://127.0.0.1:${port}/?vehicle=uh60`, { waitUntil: 'networkidle' });
   await page.waitForTimeout(600);

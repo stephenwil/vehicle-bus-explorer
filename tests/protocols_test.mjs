@@ -33,14 +33,30 @@ test('1553 no-response ends with the 14 µs timeout and is not ok', () => {
   const f = encode1553({ xfer: 'RT_BC', rt: 3, sa: 1, dataWords: [1], noResponse: true });
   assert.equal(f.ok, false); assert.equal(f.noResponse, true); assert.equal(f.wireUs, 20 + 14);
 });
+test('1553 RT-to-RT fails when its destination terminal does not answer', () => {
+  const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('uh60'), 'uh60m');
+  sim.toggleFault('no_resp:fadec', true);
+  for (let i = 0; i < 4; i++) sim.tick(0.05);
+  const frame = sim.log.find(e => e.msgId === 'uh60_afcs_fadec' && !e.isRetry);
+  assert.ok(frame);
+  assert.equal(frame.ok, false);
+  assert.equal(frame.decoded.noResponse, true);
+  assert.match(frame.errReason, /No response from T700 FADEC/);
+});
 test('CAN error frames: active flag is dominant, passive is recessive', () => {
   assert.deepEqual(encodeCanErrorFrame({ errorType: 'CRC', passive: false }).wireBits.slice(0, 6), [0, 0, 0, 0, 0, 0]);
   assert.deepEqual(encodeCanErrorFrame({ errorType: 'CRC', passive: true }).wireBits.slice(0, 6), [1, 1, 1, 1, 1, 1]);
 });
 test('CAN-H short logs CAN error frames alongside the corrupted frames', () => {
   const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('hmmwv'));
-  sim.toggleFault('can_short', true); for (let i = 0; i < 20; i++) sim.tick(0.05);
+  sim.toggleFault('can_short', true);
+  let errorFrameInTimeline = false;
+  for (let i = 0; i < 20; i++) {
+    sim.tick(0.05);
+    errorFrameInTimeline ||= sim.busState.get('can_j1939').scheduler.stats().current.some(tx => tx.msgId.endsWith('_ERR'));
+  }
   assert.ok(sim.log.some(e => e.isCanError && e.decoded.errorType === 'BIT'));
+  assert.ok(errorFrameInTimeline, 'error-frame duration is included in the live bus timeline');
 });
 test('1553 word order per transfer type', () => {
   const t = f => f.words.map(w => w.type).join(',');

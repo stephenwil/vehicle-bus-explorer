@@ -87,6 +87,17 @@ test('BC takeover by the backup is a BACKUP BC caution', () => {
   assert.equal(sim.busState.get(bus.id).activeBc, bus.backupBc);
   assert.ok(computeWarnings(sim).some(x => x.level === 'CAUTION' && x.text === `${bus.name} BACKUP BC` && x.source === bus.id));
 });
+test('BC silence raises a WARNING until the backup controller takes over', () => {
+  const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('uh60'), 'uh60m');
+  const bus = sim.busState.get('b1553_flt');
+  sim.toggleFault('bc_fail:b1553_flt', true);
+  assert.ok(computeWarnings(sim).some(x => x.level === 'WARNING' && x.text === `${bus.name} BC SILENT`));
+  assert.ok(!computeWarnings(sim).some(x => x.level === 'CAUTION' && x.text === `${bus.name} BACKUP BC`));
+  run(sim, 6, 0.02);
+  const warnings = computeWarnings(sim);
+  assert.ok(!warnings.some(x => x.text === `${bus.name} BC SILENT`));
+  assert.ok(warnings.some(x => x.level === 'CAUTION' && x.text === `${bus.name} BACKUP BC`));
+});
 test('generator failure with the APU off is a LOAD SHED caution', () => {
   const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('uh60'), 'uh60m');
   sim.toggleFault('gen_fail', true); run(sim, 4);

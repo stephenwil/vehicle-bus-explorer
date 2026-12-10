@@ -134,31 +134,40 @@ function drawTimeline(canvas, bs, tm, sim, onSelectFrame) {
   canvas._hits = [];
   if (!tm || !tm.frameUs) return;
   const x0 = 6, uw = w - 12, top = 22, bh = h - top - 16;
-  const perDiv = tm.kind === 'bc_frame' ? 1250 : tm.frameUs / 10;
-  const px = us => x0 + us / tm.frameUs * uw;
+  // Keep the recent overrun visible long enough to inspect its transactions beyond the minor-frame boundary.
+  if (tm.lastOverrun && sim.simTime - tm.lastOverrun.atSec <= 1) {
+    canvas._busy = { idx: tm.lastOverrun.frameIdx, current: tm.lastOverrun.current, late: true };
+  } else if (tm.current.length) {
+    canvas._busy = { idx: tm.frameIdx, current: tm.current, late: false };
+  } else if (canvas._busyBus !== bs.id) {
+    canvas._busy = null;
+  }
+  canvas._busyBus = bs.id;
+  const shown = canvas._busy ? canvas._busy.current : [];
+  const spanUs = shown.reduce((end, tx) => Math.max(end, tx.startUs + tx.durUs), tm.frameUs);
+  const perDiv = tm.kind === 'bc_frame' ? 1250 : spanUs / 10;
+  const px = us => x0 + us / spanUs * uw;
   ctx.font = `10px ${MONO}`;
   ctx.textAlign = 'left'; ctx.fillStyle = meta.color;
-  ctx.fillText(`${tm.kind.toUpperCase()} FRAME · ${fmtUs(tm.frameUs)}`, 8, 13);
+  ctx.fillText(`${tm.kind.toUpperCase()} FRAME · ${fmtUs(tm.frameUs)}${spanUs > tm.frameUs ? ' · LATE' : ''}`, 8, 13);
   ctx.textAlign = 'right'; ctx.fillStyle = '#94a3b8';
   ctx.fillText(`${fmtUs(perDiv)}/div · ${tm.lastLoadPct.toFixed(1)}% busy`, w - 8, 13);
   ctx.strokeStyle = '#132238'; ctx.lineWidth = 1;
-  for (let d = 0; d * perDiv <= tm.frameUs + 1; d++) {
+  for (let d = 0; d * perDiv <= spanUs + 1; d++) {
     const x = Math.round(px(d * perDiv)) + 0.5;
     ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, top + bh); ctx.stroke();
   }
   ctx.strokeRect(x0 + 0.5, top + 0.5, uw, bh);
-  // sparse buses often close empty frames; keep showing the last busy one so there is something to click
-  if (tm.current.length) canvas._busy = { idx: tm.frameIdx, current: tm.current };
-  else if (canvas._busyBus !== bs.id) canvas._busy = null;
-  canvas._busyBus = bs.id;
-  const shown = canvas._busy ? canvas._busy.current : [];
-  if (canvas._busy && !tm.current.length) {
+  if (canvas._busy?.late) {
+    ctx.fillStyle = '#f59e0b'; ctx.textAlign = 'left';
+    ctx.fillText(`(late frame #${canvas._busy.idx} · recent overrun)`, 8, h - 3);
+  } else if (canvas._busy && !tm.current.length) {
     ctx.fillStyle = '#64748b'; ctx.textAlign = 'left';
     ctx.fillText(`(frame #${tm.frameIdx} idle: showing last busy frame #${canvas._busy.idx})`, 8, h - 3);
   }
   const sel = sim.selectedFrame;
   shown.forEach((tx, i) => {
-    const x = px(tx.startUs), bw = Math.max(2, tx.durUs / tm.frameUs * uw);
+    const x = px(tx.startUs), bw = Math.max(2, tx.durUs / spanUs * uw);
     const isSel = sel && sel.busId === bs.id && sel.msgId === tx.msgId && Math.abs(sel.ts - tx.tsSec) < 0.002;
     ctx.fillStyle = meta.color; ctx.globalAlpha = isSel ? 1 : (i % 2 ? 0.6 : 0.8);
     ctx.fillRect(x, top + 3, bw, bh - 6);
@@ -169,7 +178,7 @@ function drawTimeline(canvas, bs, tm, sim, onSelectFrame) {
   if (!shown.length) { ctx.fillStyle = '#64748b'; ctx.textAlign = 'center'; ctx.fillText('no frame closed yet', w / 2, top + bh / 2 + 3); }
   ctx.fillStyle = '#64748b'; ctx.textAlign = 'left';
   if (!(canvas._busy && !tm.current.length)) ctx.fillText('0', x0, h - 3);
-  ctx.textAlign = 'right'; ctx.fillText(fmtUs(tm.frameUs), w - 6, h - 3);
+  ctx.textAlign = 'right'; ctx.fillText(fmtUs(spanUs), w - 6, h - 3);
 
   const find = (e) => {
     const r = canvas.getBoundingClientRect();

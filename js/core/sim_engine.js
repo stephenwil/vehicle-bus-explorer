@@ -555,7 +555,23 @@ export class BusSimEngine {
   // Encode one message for its bus's protocol. Shared by live transmit and the load-time wire-time dry run.
   _encodeFrame(bs, msg, srcNode, built, corruptError, noResponse = false) {
     let decoded;
-    if (bs.protocol === '1553B') {
+    if (FAMILY_1553.includes(bs.protocol) && built.xfer === 'BCAST') {
+      const bcast = encode1553({
+        rt: 31, tr: 0, sa: 0, dataWords: built.dataWords || [0], busChannel: bs.activeChannel,
+        xfer: 'BCAST', mc: built.mc ?? 17,
+        corruptWordIdx: corruptError ? 1 : -1, corruptBitIdx: corruptError ? 5 : -1,
+      });
+      if (bs.protocol === 'STANAG3910') {
+        decoded = {
+          protocol: 'STANAG3910', busChannel: bs.activeChannel, lsCmd: bcast, lsRt: 31, lsSa: 0,
+          hsFc: 0, hsDa: 0, hsSa: 0, hsWordCount: 0, hsWords: [],
+          fcs: 0, rxFcs: 0, fcsOk: true, ok: bcast.ok, wireUs: bcast.wireUs, hsUs: 0,
+          headerLabel: `LS ${bcast.headerLabel}`,
+        };
+      } else {
+        decoded = bcast;
+      }
+    } else if (bs.protocol === '1553B') {
       decoded = encode1553({
         rt: built.rt ?? srcNode.rt ?? 1, tr: built.tr ?? 1, sa: built.sa ?? 1,
         dataWords: built.dataWords || [0], busChannel: bs.activeChannel,
@@ -646,8 +662,10 @@ export class BusSimEngine {
 
   _transmitMessage(msg, spawnVisuals, isGatewayCopy = false, tsSec = this.simTime) {
     const bs = this.busState.get(msg.bus);
-    const srcNode = this.nodeState.get(msg.src);
-    if (!bs || !srcNode || !srcNode.powered || srcNode.shed || srcNode.isolated) return;
+    if (!bs) return;
+    const sourceId = msg.isBroadcast && bs.activeBc ? bs.activeBc : msg.src;
+    const srcNode = this.nodeState.get(sourceId);
+    if (!srcNode || !srcNode.powered || srcNode.shed || srcNode.isolated) return;
     if (msg.requiresRadar && !this.plant.radarOn) return;
     if (this._busSilent(bs)) return;   // failed BC, no backup in control: nobody issues commands
     const is1553 = FAMILY_1553.includes(bs.protocol);
@@ -730,16 +748,15 @@ export class BusSimEngine {
     }
 
     // 1553 family: an RT that does not answer (no_resp) or cannot hear (stub open) times out the transaction
+    const built = msg.build(this.plant, this);
     const rtDown = (id) => { const n = this.nodeState.get(id); return !!n && (n.noResp || n.stubOpen); };
-    const fromBc = msg.src === bs.bcNode || msg.src === bs.activeBc;
-    const noResp = is1553 && (rtDown(msg.src) || (fromBc && msg.dst.some(rtDown)));
+    const noResp = is1553 && built.xfer !== 'BCAST' && (rtDown(sourceId) || msg.dst.some(rtDown));
     if (noResp) {
-      const downId = rtDown(msg.src) ? msg.src : msg.dst.find(rtDown);
+      const downId = rtDown(sourceId) ? sourceId : msg.dst.find(rtDown);
       const dn = this.nodeState.get(downId);
       errReason = `No response from ${dn.short || dn.name}${dn.rt !== undefined ? ` (RT ${dn.rt})` : ''} on Bus ${bs.activeChannel}: status timeout`;
     }
 
-    const built = msg.build(this.plant, this);
     const decoded = this._encodeFrame(bs, msg, srcNode, built, corruptError, noResp);
     if (isGatewayCopy) bs.scheduler.recordExternal(msg, tsSec, decoded.wireUs);   // R9: target bus load + timeline
 
@@ -776,7 +793,7 @@ export class BusSimEngine {
     const entry = {
       seq: ++this.frameSeq, ts: tsSec, busId: bs.id, protocol: bs.protocol,
       busChannel: bs.activeChannel, msgId: msg.id, msgName: msg.name,
-      src: msg.src, dst: activeDests, ok, isError: !ok, isFailover, isGateway: isGatewayCopy,
+      src: sourceId, dst: activeDests, ok, isError: !ok, isFailover, isGateway: isGatewayCopy,
       errReason, headerLabel: decoded.headerLabel,
       summary: ok ? (built.summary || msg.name) : errReason,
       decoded, signals: built.signals || {}, wireUs: decoded.wireUs,
@@ -785,9 +802,13 @@ export class BusSimEngine {
 
     if (canErrType) {
       const errDecoded = encodeCanErrorFrame({ errorType: canErrType, passive: bs.tec >= 128 || bs.canMode === 'BUS-OFF', bitrate: bs.bitrate || 500_000 });
+      const errorId = `${msg.id}_ERR`;
+      const errorName = `Error frame (${canErrType})`;
+      const errorTs = tsSec + decoded.wireUs / 1e6;
+      bs.scheduler.recordExternal({ id: errorId, name: errorName }, errorTs, errDecoded.wireUs);
       this._recordLog({
-        seq: ++this.frameSeq, ts: tsSec, busId: bs.id, protocol: bs.protocol, busChannel: bs.activeChannel,
-        msgId: `${msg.id}_ERR`, msgName: `Error frame (${canErrType})`, src: msg.src, dst: ['ALL'],
+        seq: ++this.frameSeq, ts: errorTs, busId: bs.id, protocol: bs.protocol, busChannel: bs.activeChannel,
+        msgId: errorId, msgName: errorName, src: msg.src, dst: ['ALL'],
         ok: false, isError: true, isCanError: true, isFailover: false, isGateway: isGatewayCopy,
         errReason, headerLabel: errDecoded.headerLabel,
         summary: `${errDecoded.passive ? 'Passive' : 'Active'} error flag after ${msg.name}: ${errReason}`,

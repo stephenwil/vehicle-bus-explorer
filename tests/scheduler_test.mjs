@@ -138,6 +138,7 @@ test('engine logs a frame overrun to the system log', () => {
   sim.queueAperiodic(bus.id, m.id, { policy: 'immediate', count: 400 });
   sim.tick(0.05);
   assert.ok(sim.getBusTiming(bus.id).overruns >= 1);
+  assert.ok(sim.getBusTiming(bus.id).lastOverrun.current.some(tx => tx.startUs > sim.getBusTiming(bus.id).frameUs));
   assert.ok(sim.log.some(f => f.isSystem && /^FRAME OVERRUN: minor frame \d of major frame \d+ needed \d+ µs, but a minor frame is only 12,500 µs\.$/.test(f.summary || '')), 'overrun line in system log');
   assert.equal(sim.getBusTiming('nope'), null);
 });

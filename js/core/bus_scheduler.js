@@ -64,6 +64,7 @@ class BusScheduler {
     this.immQ = []; this.spareQ = [];   // aperiodic queues: { msg, wire, afterUs }
     this.events = [];        // pending notifications for the engine (frame overruns)
     this.lastLoadPct = 0; this.peakLoadPct = 0; this.overruns = 0;
+    this.lastOverrun = null;
     this.loadHistory = []; this.current = [];
   }
 
@@ -75,12 +76,12 @@ class BusScheduler {
   // ---- planning ---------------------------------------------------------------
   _planBc() {
     const { IMG_US } = TIMING;
-    const per = this.messages.map((m) => quantisePeriodMinors(periodOf(m)));
+    const per = this.messages.map((m) => m.isEvent ? 0 : quantisePeriodMinors(periodOf(m)));
     const cycle = Math.max(1, ...per);
     const load = new Array(cycle).fill(0);
     this.cycleMinors = cycle;
     this.minorTable = Array.from({ length: cycle }, () => []);
-    const order = this.messages.map((m, i) => i).sort((a, b) => per[a] - per[b] || a - b);
+    const order = this.messages.map((m, i) => i).filter(i => per[i] > 0).sort((a, b) => per[a] - per[b] || a - b);
     for (const i of order) {
       let best = 0, bestMax = Infinity;
       for (let o = 0; o < per[i]; o++) {
@@ -313,6 +314,7 @@ class BusScheduler {
     if (this.kind === 'bc_frame') {
       while (this.bcRecs.length && this.bcRecs[0].end <= t1) {
         const r = this.bcRecs.shift();
+        if (r.over) this.lastOverrun = { frameIdx: r.n, atSec: r.startUs / 1e6, usedUs: r.used, current: r.txs.map(t => ({ ...t })) };
         this._record(r.used, r.txs);
       }
       return;
@@ -329,6 +331,7 @@ class BusScheduler {
     return {
       kind: this.kind, frameUs: this.frameUs, frameIdx: this.closed,
       lastLoadPct: this.lastLoadPct, peakLoadPct: this.peakLoadPct, overruns: this.overruns,
+      lastOverrun: this.lastOverrun ? { ...this.lastOverrun, current: this.lastOverrun.current.map(t => ({ ...t })) } : null,
       loadHistory: this.loadHistory.slice(), current: this.current.map(t => ({ ...t })),
     };
   }

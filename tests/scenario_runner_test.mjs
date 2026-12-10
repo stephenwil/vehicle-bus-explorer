@@ -19,6 +19,17 @@ test('every scenario of every pack runs headless: waits resolve and expects hold
   }
 });
 
+test('Typhoon and UH-60 include the four bus-teaching walkthroughs', () => {
+  for (const [packId, variantId] of [['typhoon', 'tranche3a'], ['uh60', 'uh60m']]) {
+    const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack(packId), variantId);
+    assert.ok(sim.config.scenarios.length >= 5, `${packId} should have at least 5 scenarios`);
+    const ids = new Set(sim.config.scenarios.map(sc => sc.id));
+    for (const id of ['bus_tour', 'bus_load', 'bc_takeover', 'no_response']) {
+      assert.ok([...ids].some(scenarioId => scenarioId.endsWith(id)), `${packId} is missing the ${id} scenario`);
+    }
+  }
+});
+
 test('waitFor blocks until the condition holds', () => {
   const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('uh60'), 'uh60m');
   const sc = { id: 't', steps: [{ title: 'cut', text: '', action: (s) => s.toggleFault('cut_1553_a', true), waitFor: (s) => s.log.some(e => e.isFailover) }] };

@@ -69,6 +69,12 @@ function populateVariantSelect(pack) {
   $('selVariant').value = currentVariantId;
 }
 
+function setSimulationPaused(paused) {
+  sim.paused = paused;
+  $('btnPause').textContent = sim.paused ? '▶ Run' : '❚❚ Pause';
+  $('btnPause').classList.toggle('on', sim.paused);
+}
+
 const appHandle = {
   selectVariant(variantId) {
     currentVariantId = variantId;
@@ -76,6 +82,9 @@ const appHandle = {
   },
   showTab(tab) {
     showTab(tab);
+  },
+  setPaused(paused) {
+    setSimulationPaused(paused);
   },
 };
 
@@ -570,9 +579,7 @@ $('selVehicle').onchange = (e) => { currentPackId = e.target.value; currentVaria
 $('selVariant').onchange = (e) => { currentVariantId = e.target.value; loadActiveVehicle(true); };
 $('selDil').onchange = (e) => { sim.timeDilation = Number(e.target.value); };
 $('btnPause').onclick = () => {
-  sim.paused = !sim.paused;
-  $('btnPause').textContent = sim.paused ? '▶ Run' : '❚❚ Pause';
-  $('btnPause').classList.toggle('on', sim.paused);
+  setSimulationPaused(!sim.paused);
 };
 $('btnStep').onclick = () => {
   if (!sim.paused) {

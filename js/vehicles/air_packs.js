@@ -2,6 +2,7 @@
 // Coordinates are in vehicle-local meters: +X = Nose/Forward, +Y = Up, +Z = Starboard/Right.
 
 import { registerVehiclePack } from '../core/pack_registry.js';
+import { computeWarnings } from '../core/warnings.js';
 import { packU16, makeStandardAirControls, makeCommonFaults } from './shared.js';
 
 // ── 1. UH-60 BLACK HAWK ──────────────────────────────────────────────────────
@@ -14,6 +15,7 @@ registerVehiclePack({
   modelType: 'uh60',
   cruiseKt: 150,
   defaultStores: 8,
+  criticalSignals: ['attitude', 'rpm', 'torque'],
   architecture: 'Rockwell Collins CAAS / FACE & MOSA Open Flight Deck + Dual-Redundant MIL-STD-1553B',
   datalinks: ['Link 16 (MIDS-JTRS)', 'JBCP / Blue Force Tracker', 'SADL / EPLRS', 'MUOS UHF SATCOM', 'Ku-CDL HAWKLINK (MH-60R)'],
   power: { standard: 'MIL-STD-704F', railLabel: '115V 400Hz 3Φ + 28V DC', unit: 'kVA', capacity: 90, baseLoad: 24, radarDraw: 9 },
@@ -117,10 +119,18 @@ registerVehiclePack({
   ],
   messages: [
     {
+      id: 'uh60_sync_flt', name: 'Flight 10 Hz BCAST Sync (MC17)', bus: 'b1553_flt', src: 'mc', dst: ['fadec', 'afcs', 'ase'], periodMs: 100, isBroadcast: true,
+      build: () => ({ xfer: 'BCAST', mc: 17, dataWords: [0], summary: 'Major-frame synchronise (mode code 17)' }),
+    },
+    {
+      id: 'uh60_sync_1760', name: 'Stores 10 Hz BCAST Sync (MC17)', bus: 'b1760_sms', src: 'mc', dst: ['esss'], periodMs: 100, isBroadcast: true,
+      build: () => ({ xfer: 'BCAST', mc: 17, dataWords: [0], summary: 'Major-frame synchronise (mode code 17)' }),
+    },
+    {
       id: 'uh60_fadec', name: 'T700 Torque / Np Status', bus: 'b1553_flt', src: 'fadec', dst: ['mc', 'afcs'], periodMs: 120,
       gatewayForward: { viaNode: 'mc', toBus: 'gbe_caas', toDst: ['caas'] },
       build: (pl) => ({
-        rt: 4, tr: 1, sa: 2,
+        rt: 4, tr: 1, sa: 2, xfer: 'RT_BC',
         dataWords: [packU16(pl.torquePct, 10), packU16(pl.engineRpm, 10), packU16(pl.fuelPct, 10), 0x0A12],
         summary: `TRQ ${pl.torquePct.toFixed(0)}% · Nr ${pl.engineRpm.toFixed(0)}% · Fuel ${pl.fuelPct.toFixed(0)}%`,
         signals: {
@@ -133,12 +143,28 @@ registerVehiclePack({
     {
       id: 'uh60_afcs', name: 'AFCS Cyclic / Collective Cmd', bus: 'b1553_flt', src: 'mc', dst: ['afcs'], periodMs: 100,
       build: (pl) => ({
-        rt: 2, tr: 0, sa: 1,
+        rt: 2, tr: 0, sa: 1, xfer: 'BC_RT',
         dataWords: [packU16(pl.collective, 10), packU16(pl.pitch, 10, 90), packU16(pl.roll, 10, 90)],
         summary: `Coll ${pl.collective}% · Pitch ${pl.pitch}° · Roll ${pl.roll}°`,
         signals: {
           attitude: { label: 'AFCS Pitch/Roll', value: pl.pitch, formatted: `P ${pl.pitch >= 0 ? '+' : ''}${pl.pitch}° / R ${pl.roll >= 0 ? '+' : ''}${pl.roll}°`, unit: '' },
         },
+      }),
+    },
+    {
+      id: 'uh60_afcs_fadec', name: 'AFCS → FADEC Control Demand (RT-to-RT)', bus: 'b1553_flt', src: 'afcs', dst: ['fadec'], periodMs: 100,
+      build: (pl) => ({
+        rt: 4, rt2: 2, sa: 3, sa2: 2, xfer: 'RT_RT',
+        dataWords: [packU16(pl.collective, 10), packU16(pl.throttle, 10)],
+        summary: `AFCS → FADEC control demand · collective ${pl.collective}%`,
+      }),
+    },
+    {
+      id: 'uh60_maint_dump', name: 'Flight Maintenance Dump (32 words)', bus: 'b1553_flt', src: 'mc', dst: ['fadec'], isEvent: true,
+      build: () => ({
+        rt: 4, tr: 0, sa: 30, xfer: 'BC_RT',
+        dataWords: Array.from({ length: 32 }, (_, i) => (0x2000 + i) & 0xFFFF),
+        summary: 'Aperiodic maintenance dump · 32 data words',
       }),
     },
     {
@@ -210,6 +236,47 @@ registerVehiclePack({
         { title: 'Inject Babbling LRU', text: 'Watch red parity-error frames erupt in 3D and the Bus Log. After 5 illegal transmissions, the Bus Controller commands RT isolation so nominal flight traffic continues safely.', tab: 'log', action: (s) => { s.repairAllFaults(); s.toggleFault('babbler', true); } },
         { title: 'Inspect the Corrupted 1553B Word', text: 'Click any red BABBLE row in the Bus Log (or open Decoder) to see the failed odd-parity check and ME (Message Error) status bit.', tab: 'decoder', action: () => {} },
         { title: 'Clear Fault', text: 'Node reset and returned to service.', tab: 'controls', action: (s) => s.repairAllFaults() },
+      ],
+    },
+    {
+      id: 'uh60_bus_tour',
+      name: 'UH-60 Bus Architecture Tour',
+      summary: 'Trace the Black Hawk flight-control, navigation, mission-computer and EO/IR paths; inspect AFCS-to-FADEC RT-to-RT traffic.',
+      steps: [
+        { title: 'Flight / Engine 1553B', text: 'The mission computer schedules flight commands while FADEC returns torque and rotor-state telemetry. Inspect the separate AFCS-to-FADEC RT-to-RT transaction.', evidence: 'The selected scope frame shows RT-to-RT command words, both terminal responses and the data transfer.', tab: 'wire', focus: { buses: ['b1553_flt'], nodes: ['mc', 'afcs', 'fadec', 'ase'] }, camera: 'top', select: { msgId: 'uh60_afcs_fadec' }, scope: true, expect: (s) => s.selectedFrame?.decoded?.xfer === 'RT_RT' },
+        { title: 'EGI / CNS ARINC 429', text: 'The EGI sends navigation words to mission and cockpit systems over its separate one-way ARINC 429 link.', evidence: 'Follow the EGI connection; it is separate from the redundant flight-control bus.', tab: 'wire', focus: { buses: ['a429_nav'], nodes: ['egi', 'mc', 'caas'] }, camera: 'iso' },
+        { title: 'CAAS Mission Ethernet', text: 'The CAAS displays and tactical datalink attach to the mission Ethernet backbone, which receives selected data through the mission computer gateway.', evidence: 'The cyan GbE backbone is a mission-system path, not the safety-critical 1553B control bus.', tab: 'wire', focus: { buses: ['gbe_caas'], nodes: ['mc', 'caas', 'link16'] }, camera: 'side' },
+        { title: 'EO/IR ARINC 818', text: 'The nose FLIR video stream uses a dedicated high-rate optical link into the cockpit and mission computer.', evidence: 'The fiber path carries video independently of the 1553B control transactions.', tab: 'wire', focus: { buses: ['a818_eoir'], nodes: ['eoir', 'caas', 'mc'] }, camera: 'iso' },
+      ],
+    },
+    {
+      id: 'uh60_bus_load',
+      name: 'UH-60 Bus Load & Frame Overrun',
+      summary: 'Compare spare-time maintenance transfers with an immediate burst that exceeds a 12.5 ms minor frame.',
+      steps: [
+        { title: 'Maintenance Dump in Spare Time', text: 'Queue eight aperiodic 32-word transfers with the spare-time policy. The BC schedule inserts them only into unused minor-frame capacity.', evidence: 'The load meter peaks while the batch drains, with no frame overrun.', tab: 'wire', focus: { buses: ['b1553_flt'], nodes: ['mc', 'fadec'] }, camera: 'top', action: (s) => s.queueAperiodic('b1553_flt', 'uh60_maint_dump', { policy: 'spare', count: 8 }), waitFor: (s) => s.busState.get('b1553_flt').scheduler.spareQueued() === 0 && s.log.some(f => f.msgId === 'uh60_maint_dump'), waitText: 'Waiting for the spare-time dump to drain…', select: { busId: 'b1553_flt', msgId: 'uh60_maint_dump' }, scope: true, expect: (s) => s.getBusTiming('b1553_flt').overruns === 0 && s.getBusTiming('b1553_flt').peakLoadPct > 0 },
+        { title: 'Immediate Burst Overruns the Frame', text: 'The same payload is sent immediately. The simulator carries the late start into the following minor frame and marks the overrun rather than dropping the burst.', evidence: 'Inspect the selected bus timeline after the overrun condition is reached.', tab: 'wire', action: (s) => s.queueAperiodic('b1553_flt', 'uh60_maint_dump', { policy: 'immediate', count: 24 }), waitFor: (s) => s.getBusTiming('b1553_flt').overruns > 0, waitText: 'Waiting for the immediate burst to exceed the minor-frame budget…', select: { busId: 'b1553_flt', msgId: 'uh60_maint_dump' }, scope: true, expect: (s) => s.getBusTiming('b1553_flt').overruns > 0 && s.selectedFrame?.msgId === 'uh60_maint_dump' },
+      ],
+    },
+    {
+      id: 'uh60_bc_takeover',
+      name: 'UH-60 Bus Controller Takeover',
+      summary: 'Follow primary-BC loss, the silent interval, and the backup AFCS resuming the flight schedule.',
+      steps: [
+        { title: 'Mission Computer BC Fails', text: 'The primary mission-computer BC stops issuing commands. The simulation pauses during the silent interval so the WARNING can be inspected before takeover.', evidence: 'The caution/warning panel marks the silent BC condition as a WARNING.', tab: 'display', focus: { buses: ['b1553_flt'], nodes: ['mc', 'afcs', 'fadec'] }, action: (s, app) => { s.toggleFault('bc_fail:b1553_flt', true); app.setPaused(true); }, expect: (s) => computeWarnings(s).some(w => w.level === 'WARNING' && w.text === `${s.busState.get('b1553_flt').name} BC SILENT`) },
+        { title: 'AFCS Backup BC Takes Control', text: 'Resume the simulation. After three missed 12.5 ms minor frames, the AFCS takes control and the flight/engine schedule resumes.', evidence: 'The BC FAIL warning clears and the caution/warning panel now shows BACKUP BC.', tab: 'display', action: (s, app) => app.setPaused(false), waitFor: (s) => s.busState.get('b1553_flt').bcFail?.tookOver === true, waitText: 'Waiting for the backup BC to take control…', expect: (s) => s.busState.get('b1553_flt').activeBc === 'afcs' && computeWarnings(s).some(w => w.level === 'CAUTION' && w.text === `${s.busState.get('b1553_flt').name} BACKUP BC`) },
+        { title: 'Inspect the Takeover Log', text: 'The controller handoff is also recorded as a system event in the Bus Log.', evidence: 'Find the BACKUP BC line showing the AFCS took control.', tab: 'log', expect: (s) => s.log.some(f => f.tag === 'BACKUP BC' && /AFCS/.test(f.summary)) },
+        { title: 'Restore Primary Control', text: 'Clear the injected BC failure and return the bus to its baseline controller.', tab: 'controls', action: (s) => s.repairAllFaults() },
+      ],
+    },
+    {
+      id: 'uh60_no_response',
+      name: 'UH-60 Unresponsive FADEC Terminal',
+      summary: 'Follow a no-response timeout, redundant-channel retry, and stale engine telemetry.',
+      steps: [
+        { title: 'FADEC Stops Answering', text: 'Inject a no-response condition on the FADEC RT. The scope shows the 14 µs timeout, followed by a retry on redundant Bus B.', evidence: 'Select the retry frame and verify its timeout gap and Bus B channel.', tab: 'wire', focus: { buses: ['b1553_flt'], nodes: ['fadec', 'mc', 'afcs'] }, action: (s) => s.toggleFault('no_resp:fadec', true), waitFor: (s) => s.log.some(f => f.msgId === 'uh60_fadec' && f.isRetry && f.busChannel === 'B'), waitText: 'Waiting for the RT timeout and Bus B retry…', select: { msgId: 'uh60_fadec' }, scope: true, expect: (s) => s.selectedFrame?.isRetry && s.selectedFrame.busChannel === 'B' && s.selectedFrame.decoded.gaps.some(g => g.us === 14) },
+        { title: 'Torque Data Ages to STALE', text: 'Repeated polls still receive no FADEC response. The last valid torque value remains visible with an increasing age until it crosses the freshness threshold.', evidence: 'The torque value is marked STALE and its age exceeds 600 ms.', tab: 'display', waitFor: (s) => s.getSignal('torque').status === 'STALE', waitText: 'Waiting for the last valid torque value to age…', expect: (s) => s.getSignal('torque').status === 'STALE' && s.getSignal('torque').ageMs >= 600 },
+        { title: 'Restore FADEC Telemetry', text: 'Clear the RT fault and wait for a fresh torque poll to replace the stale value.', tab: 'controls', action: (s) => s.repairAllFaults(), waitFor: (s) => s.getSignal('torque').status === 'OK', waitText: 'Waiting for a fresh RT response…', expect: (s) => s.getSignal('torque').status === 'OK' },
       ],
     },
   ],

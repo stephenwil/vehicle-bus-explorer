@@ -17,11 +17,12 @@ export function resolveSelect(sim, select) {
   }) || null;
 }
 
-/** The `app` handle given to step actions when no UI exists: variant switches reload the sim, UI-only calls are no-ops. */
+/** The `app` handle given to step actions when no UI exists: variant switches and pause state update the sim; UI-only calls are no-ops. */
 export function createStubApp(sim) {
   return {
     selectVariant(variantId) { sim.loadVehicle(sim.config.pack, variantId); },
     showTab() {},
+    setPaused(paused) { sim.paused = paused; },
   };
 }
 

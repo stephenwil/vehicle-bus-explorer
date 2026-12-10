@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.3.0 — 2026-12-10
+- Added four guided bus-architecture and fault/timing scenarios each for the Typhoon and UH-60, including per-bus focus, RT-to-RT scope selections, bus load/overrun evidence, BC takeover, and no-response retries.
+- Added illustrative 1553-family broadcast mode-code 17 sync traffic at 10 Hz, explicit RT_BC / BC_RT / RT_RT transfers, and event-only 32-word maintenance dumps for the Typhoon and UH-60.
+- Added a WARNING while a bus controller is silent and a BACKUP BC CAUTION after takeover; documented the instruments and the 80 Hz minor / 10 Hz major schedule.
+
 ## v2.2.0 — 2026-12-10
 - **Eurofighter Typhoon re-proportioned from the standalone `avionics-databus-sim` model** (`js/scene/model_builder.js`): fuselage stations, canopy, chin intake, wing and canard planforms, fin, nozzles and DASS pods now use that repo's dimensions, mapped into this viewer as `x' = 0.66·x + 0.37`, `y',z' = 0.66·(y,z)`. Span-to-length is back to the real 0.69 (it was 0.81 in v2.1.0, which made the delta look stubby), and the fuselage uses the old repo's slab-sided superellipse sections (`n = 2.6`, new `st.n` option in `addLoftedBody`).
 - **External stores on 13 hardpoints**, with one representative loadout per variant: Tranche 3A swing-role (4 Paveway IV, 3 Meteor, 2 ASRAAM, Litening, 2 tanks), Tranche 4 deep strike (2 Storm Shadow, 3 Meteor, 2 ASRAAM, Litening, centreline tank) and T3 two-seat ferry (3 tanks, 2 ASRAAM). The centreline station sits aft of the chin intake so its tank no longer cuts through it. A new **Stores** toolbar button shows or hides them; it only appears on vehicles that carry stores.
