@@ -18,6 +18,7 @@ import {
   encodeArinc818,
 } from './bus_protocols.js';
 import { resolveVariantConfig } from './pack_registry.js';
+import { createBusScheduler } from './bus_scheduler.js';
 
 export const MAX_LOG = 400;
 export const MAX_BUS_HISTORY = 48;
@@ -33,7 +34,6 @@ export class BusSimEngine {
     this.plant = {};
     this.busState = new Map();
     this.nodeState = new Map();
-    this.schedule = [];
     this.activeFaults = new Set();
 
     this.log = [];
@@ -113,7 +113,6 @@ export class BusSimEngine {
         fiberCut: false,
         txCount: 0,
         errCount: 0,
-        busyUsWindow: 0,
         utilPct: 0,
         lastFrame: null,
       });
@@ -135,11 +134,12 @@ export class BusSimEngine {
       });
     }
 
-    this.schedule = this.config.messages.map((m, i) => ({
-      msg: m,
-      periodSec: (m.periodMs || 100) / 1000,
-      nextTime: (i * 0.017) % ((m.periodMs || 100) / 1000),
-    }));
+    // One scheduler per bus; wire time comes from a dry-run encode of each message
+    for (const bs of this.busState.values()) {
+      const msgs = this.config.messages.filter(m => m.bus === bs.id);
+      const wire = new Map(msgs.map(m => [m, this._dryRun(bs, m)]));
+      bs.scheduler = createBusScheduler(bs, msgs, { wireUs: (m) => wire.get(m) });
+    }
 
     for (let k = 0; k < 28; k++) {
       this._advanceSim(0.025, false);
@@ -154,8 +154,8 @@ export class BusSimEngine {
   }
 
   triggerEventMessage(msgId) {
-    const entry = this.schedule.find(s => s.msg.id === msgId);
-    if (entry) { this._transmitMessage(entry.msg, true); return true; }
+    const known = this.config.messages.find(m => m.id === msgId);
+    if (known) { this._transmitMessage(known, true); return true; }
     const fallback = this.config.messages.find(m => m.protocol === '1760E' || m.isEvent);
     if (fallback) { this._transmitMessage(fallback, true); return true; }
     return false;
@@ -335,10 +335,10 @@ export class BusSimEngine {
 
   stepOneFrame() {
     let earliest = Infinity;
-    for (const s of this.schedule) {
-      if (s.nextTime < earliest) earliest = s.nextTime;
+    for (const bs of this.busState.values()) {
+      earliest = Math.min(earliest, bs.scheduler.nextDueSec(this.simTime));
     }
-    const delta = Math.max(0.002, earliest - this.simTime + 0.0002);
+    const delta = Number.isFinite(earliest) ? Math.max(0.002, earliest - this.simTime + 0.0002) : 0.025;
     this._advanceSim(delta, true);
     this._advancePackets(0.08);
   }
@@ -353,6 +353,7 @@ export class BusSimEngine {
   }
 
   _advanceSim(simDt, spawnVisuals) {
+    const t0 = this.simTime;
     this.simTime += simDt;
     this._stepPlant(simDt);
 
@@ -382,19 +383,15 @@ export class BusSimEngine {
       }
     }
 
-    let fired = 0;
-    for (const s of this.schedule) {
-      while (s.nextTime <= this.simTime && fired < 36) {
-        s.nextTime += s.periodSec;
-        this._transmitMessage(s.msg, spawnVisuals);
-        fired++;
-      }
-      if (s.nextTime < this.simTime - s.periodSec) s.nextTime = this.simTime + s.periodSec;
-    }
+    // Every bus decides its own exact transmit times; merge them into one time-ordered stream
+    const due = [];
+    for (const bs of this.busState.values()) due.push(...bs.scheduler.collect(t0, this.simTime));
+    due.sort((a, b) => a.tsSec - b.tsSec);
+    for (const d of due) this._transmitMessage(d.msg, spawnVisuals, false, d.tsSec);
 
     for (const bs of this.busState.values()) {
-      bs.utilPct = Math.min(98, Math.max(0, bs.utilPct * 0.94 + (bs.busyUsWindow / Math.max(1, simDt * 1e6)) * 100 * 0.06));
-      bs.busyUsWindow = 0;
+      // smoothed for display: a single minor frame's load is spiky
+      bs.utilPct = Math.min(100, bs.utilPct * 0.94 + bs.scheduler.stats().lastLoadPct * 0.06);
     }
   }
 
@@ -451,77 +448,9 @@ export class BusSimEngine {
     this._recordLog(entry, bs, spawnVisuals);
   }
 
-  _transmitMessage(msg, spawnVisuals, isGatewayCopy = false) {
-    const bs = this.busState.get(msg.bus);
-    const srcNode = this.nodeState.get(msg.src);
-    if (!bs || !srcNode || !srcNode.powered || srcNode.shed || srcNode.isolated) return;
-    if (msg.requiresRadar && !this.plant.radarOn) return;
-
-    let busBlocked = false;
-    let isFailover = false;
-    let corruptError = false;
-    let errReason = '';
-
-    if (bs.protocol === '1553B' || bs.protocol === '1760E' || bs.protocol === 'STANAG3910') {
-      if (!bs.channelAOk && !bs.channelBOk) {
-        busBlocked = true; errReason = 'Dual Channel A+B open';
-      } else if (!bs.channelAOk && bs.channelBOk) {
-        bs.activeChannel = 'B'; isFailover = true;
-      } else {
-        bs.activeChannel = 'A';
-      }
-    } else if (bs.protocol === 'AS5643') {
-      if (bs.loopCuts >= 2) {
-        busBlocked = true; errReason = 'AS5643 loop split (2 cable cuts)';
-      } else if (bs.loopCuts === 1) {
-        bs.activeChannel = 'STBY'; isFailover = true;
-      } else {
-        bs.activeChannel = 'A';
-      }
-    } else if (bs.protocol === 'FC') {
-      if (!bs.channelAOk && !bs.channelBOk) {
-        busBlocked = true; errReason = 'Both ICP FC Switches offline';
-      } else if (!bs.channelAOk && bs.channelBOk) {
-        bs.activeChannel = 'SW-B'; isFailover = true;
-      } else {
-        bs.activeChannel = 'SW-A';
-      }
-    } else if (bs.protocol === 'J1939' || bs.protocol === 'CAN11') {
-      if (bs.canMode === 'BUS-OFF') {
-        busBlocked = true; errReason = 'CAN Bus-Off (TEC ≥ 256)';
-      } else if (bs.shortCanH) {
-        bs.tec = Math.min(256, bs.tec + 16);
-        bs.rec = Math.min(128, bs.rec + 8);
-        if (bs.tec >= 256) {
-          bs.canMode = 'BUS-OFF';
-          this._pushSystemLog('BUS-OFF', `${bs.name} entered BUS-OFF (TEC=${bs.tec}) due to CAN-H short to GND.`, true);
-        } else if (bs.tec >= 128) {
-          bs.canMode = 'ERROR-PASSIVE';
-        }
-        corruptError = true;
-        errReason = `CAN-H short (TEC=${bs.tec} ${bs.canMode})`;
-      } else if (!bs.termAOk && (this.frameSeq % 3 === 0)) {
-        bs.tec = Math.min(144, bs.tec + 8);
-        corruptError = true;
-        errReason = `Missing 120Ω terminator reflection (CRC error, TEC=${bs.tec})`;
-      } else {
-        if (bs.tec > 0) bs.tec = Math.max(0, bs.tec - 1);
-        if (bs.rec > 0) bs.rec = Math.max(0, bs.rec - 1);
-        bs.canMode = bs.tec >= 128 ? 'ERROR-PASSIVE' : 'ERROR-ACTIVE';
-      }
-    } else if (bs.protocol === 'GBE') {
-      if (bs.switchFailed) { busBlocked = true; errReason = 'GbE/VICTORY switch offline'; }
-    } else if (bs.protocol === 'ARINC818') {
-      if (bs.fiberCut) { busBlocked = true; errReason = 'Optical fiber link dark'; }
-    }
-
-    if (busBlocked) {
-      bs.errCount++; srcNode.errCount++; return;
-    }
-
-    const built = msg.build(this.plant, this);
+  // Encode one message for its bus's protocol. Shared by live transmit and the load-time wire-time dry run.
+  _encodeFrame(bs, msg, srcNode, built, corruptError) {
     let decoded;
-
     if (bs.protocol === '1553B') {
       decoded = encode1553({
         rt: built.rt ?? srcNode.rt ?? 1, tr: built.tr ?? 1, sa: built.sa ?? 1,
@@ -590,10 +519,97 @@ export class BusSimEngine {
         frameSeq: (this.frameSeq + 1) & 0xFFFF, lineCount: built.lineCount || 1024,
       });
     }
+    return decoded;
+  }
+
+  // Dry-run encode at load: returns wire time and stamps msg.canId (CAN arbitration order) for the scheduler.
+  _dryRun(bs, msg) {
+    const srcNode = this.nodeState.get(msg.src) || {};
+    let wireUs = 100;
+    try {
+      const built = msg.build(this.plant, this);
+      wireUs = this._encodeFrame(bs, msg, srcNode, built, false).wireUs || wireUs;
+      if (bs.protocol === 'CAN11') msg.canId = built.id11 ?? 0x201;
+      else if (bs.protocol === 'J1939') {
+        msg.canId = (((built.priority ?? 3) & 7) << 26) | (((built.pgn ?? 0xF004) & 0x3FFFF) << 8) | ((built.sa ?? srcNode.sa ?? 0) & 0xFF);
+      }
+    } catch { /* keep the fallback wire time */ }
+    return wireUs;
+  }
+
+  _transmitMessage(msg, spawnVisuals, isGatewayCopy = false, tsSec = this.simTime) {
+    const bs = this.busState.get(msg.bus);
+    const srcNode = this.nodeState.get(msg.src);
+    if (!bs || !srcNode || !srcNode.powered || srcNode.shed || srcNode.isolated) return;
+    if (msg.requiresRadar && !this.plant.radarOn) return;
+
+    let busBlocked = false;
+    let isFailover = false;
+    let corruptError = false;
+    let errReason = '';
+
+    if (bs.protocol === '1553B' || bs.protocol === '1760E' || bs.protocol === 'STANAG3910') {
+      if (!bs.channelAOk && !bs.channelBOk) {
+        busBlocked = true; errReason = 'Dual Channel A+B open';
+      } else if (!bs.channelAOk && bs.channelBOk) {
+        bs.activeChannel = 'B'; isFailover = true;
+      } else {
+        bs.activeChannel = 'A';
+      }
+    } else if (bs.protocol === 'AS5643') {
+      if (bs.loopCuts >= 2) {
+        busBlocked = true; errReason = 'AS5643 loop split (2 cable cuts)';
+      } else if (bs.loopCuts === 1) {
+        bs.activeChannel = 'STBY'; isFailover = true;
+      } else {
+        bs.activeChannel = 'A';
+      }
+    } else if (bs.protocol === 'FC') {
+      if (!bs.channelAOk && !bs.channelBOk) {
+        busBlocked = true; errReason = 'Both ICP FC Switches offline';
+      } else if (!bs.channelAOk && bs.channelBOk) {
+        bs.activeChannel = 'SW-B'; isFailover = true;
+      } else {
+        bs.activeChannel = 'SW-A';
+      }
+    } else if (bs.protocol === 'J1939' || bs.protocol === 'CAN11') {
+      if (bs.canMode === 'BUS-OFF') {
+        busBlocked = true; errReason = 'CAN Bus-Off (TEC ≥ 256)';
+      } else if (bs.shortCanH) {
+        bs.tec = Math.min(256, bs.tec + 16);
+        bs.rec = Math.min(128, bs.rec + 8);
+        if (bs.tec >= 256) {
+          bs.canMode = 'BUS-OFF';
+          this._pushSystemLog('BUS-OFF', `${bs.name} entered BUS-OFF (TEC=${bs.tec}) due to CAN-H short to GND.`, true);
+        } else if (bs.tec >= 128) {
+          bs.canMode = 'ERROR-PASSIVE';
+        }
+        corruptError = true;
+        errReason = `CAN-H short (TEC=${bs.tec} ${bs.canMode})`;
+      } else if (!bs.termAOk && (this.frameSeq % 3 === 0)) {
+        bs.tec = Math.min(144, bs.tec + 8);
+        corruptError = true;
+        errReason = `Missing 120Ω terminator reflection (CRC error, TEC=${bs.tec})`;
+      } else {
+        if (bs.tec > 0) bs.tec = Math.max(0, bs.tec - 1);
+        if (bs.rec > 0) bs.rec = Math.max(0, bs.rec - 1);
+        bs.canMode = bs.tec >= 128 ? 'ERROR-PASSIVE' : 'ERROR-ACTIVE';
+      }
+    } else if (bs.protocol === 'GBE') {
+      if (bs.switchFailed) { busBlocked = true; errReason = 'GbE/VICTORY switch offline'; }
+    } else if (bs.protocol === 'ARINC818') {
+      if (bs.fiberCut) { busBlocked = true; errReason = 'Optical fiber link dark'; }
+    }
+
+    if (busBlocked) {
+      bs.errCount++; srcNode.errCount++; return;
+    }
+
+    const built = msg.build(this.plant, this);
+    const decoded = this._encodeFrame(bs, msg, srcNode, built, corruptError);
 
     const ok = decoded.ok && !corruptError;
     bs.txCount++;
-    bs.busyUsWindow += decoded.wireUs;
     srcNode.txCount++;
     if (!ok) { bs.errCount++; srcNode.errCount++; }
 
@@ -613,7 +629,7 @@ export class BusSimEngine {
             id: sigId, label: sigObj.label || sigId, value: sigObj.value,
             formatted: sigObj.formatted ?? String(sigObj.value), unit: sigObj.unit || '',
             busId: bs.id, protocol: bs.protocol, channel: bs.activeChannel,
-            src: msg.src, ts: this.simTime,
+            src: msg.src, ts: tsSec,
             staleMs: Math.max(600, (msg.periodMs || 150) * 4.5),
           };
           dn.rxSignals.set(sigId, rec);
@@ -623,7 +639,7 @@ export class BusSimEngine {
     }
 
     const entry = {
-      seq: ++this.frameSeq, ts: this.simTime, busId: bs.id, protocol: bs.protocol,
+      seq: ++this.frameSeq, ts: tsSec, busId: bs.id, protocol: bs.protocol,
       busChannel: bs.activeChannel, msgId: msg.id, msgName: msg.name,
       src: msg.src, dst: activeDests, ok, isError: !ok, isFailover, isGateway: isGatewayCopy,
       errReason, headerLabel: decoded.headerLabel,
@@ -670,7 +686,7 @@ export class BusSimEngine {
               signals: built.signals,
             };
           },
-        }, spawnVisuals, true);
+        }, spawnVisuals, true, tsSec);
       }
     }
   }
