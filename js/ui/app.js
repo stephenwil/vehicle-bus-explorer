@@ -81,6 +81,7 @@ function loadActiveVehicle(resetScenario = true) {
 
   sim.loadVehicle(pack, currentVariantId);
   viewport.loadConfig(sim.config);
+  $('btnStores').hidden = !viewport.hasStores();
   viewport.resize();
 
   selectedNodeId = sim.config.nodes[0]?.id || null;
@@ -428,6 +429,10 @@ $('btnXray').onclick = () => {
 $('btnLabels').onclick = () => {
   viewport.showLabels = !viewport.showLabels;
   $('btnLabels').classList.toggle('on', viewport.showLabels);
+};
+$('btnStores').onclick = () => {
+  viewport.setStoresVisible(!viewport.showStores);
+  $('btnStores').classList.toggle('on', viewport.showStores);
 };
 $('btnSpin').onclick = () => {
   viewport.autoSpin = !viewport.autoSpin;

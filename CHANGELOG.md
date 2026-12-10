@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.2.0 — 2026-12-10
+- **Eurofighter Typhoon re-proportioned from the standalone `avionics-databus-sim` model** (`js/scene/model_builder.js`): fuselage stations, canopy, chin intake, wing and canard planforms, fin, nozzles and DASS pods now use that repo's dimensions, mapped into this viewer as `x' = 0.66·x + 0.37`, `y',z' = 0.66·(y,z)`. Span-to-length is back to the real 0.69 (it was 0.81 in v2.1.0, which made the delta look stubby), and the fuselage uses the old repo's slab-sided superellipse sections (`n = 2.6`, new `st.n` option in `addLoftedBody`).
+- **External stores on 13 hardpoints**, with one representative loadout per variant: Tranche 3A swing-role (4 Paveway IV, 3 Meteor, 2 ASRAAM, Litening, 2 tanks), Tranche 4 deep strike (2 Storm Shadow, 3 Meteor, 2 ASRAAM, Litening, centreline tank) and T3 two-seat ferry (3 tanks, 2 ASRAAM). The centreline station sits aft of the chin intake so its tank no longer cuts through it. A new **Stores** toolbar button shows or hides them; it only appears on vehicles that carry stores.
+- **Retractable refuelling probe** (shown retracted) and **EJ200 afterburner plumes** that light past the same 85% reheat gate the DECU message reports.
+- DASS EW node moved to `[-2.1, 0.1, 2.8]` so it sits over the re-proportioned wing.
+- UI smoke test captures the Tranche 3A and T3 loadouts and checks the Stores button is shown only where stores exist.
+
 ## v2.1.0 — 2026-12-08
 - **Sculptural 3D Vehicle Silhouettes across all 12 platforms** (`js/scene/model_builder.js` & `js/scene/viewport.js`):
   - Replaced blocky cylinder/box primitives with multi-station lofted fuselages + blueprint bulkhead station ribs (`addLoftedBody`), beveled side/top silhouettes with wheel-arch cutouts (`makeSideExtrude` / `makeTopExtrude`), swept airfoil-section 3D wings (`addSweptWingPair`), sloped-front wrapped continuous tank tracks (`makeWrappedTrack`), and detailed alloy-rim wheels (`makeDetailedWheel`).

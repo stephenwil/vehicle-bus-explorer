@@ -26,7 +26,7 @@ function test(name, fn) {
   console.log(`  ✓ ${name}`);
 }
 
-console.log('Running Vehicle Bus Explorer v2.0.0 Core Test Suite...\n');
+console.log('Running Vehicle Bus Explorer v2.2.0 Core Test Suite...\n');
 
 // ── 1. All 10 Protocol Codecs ────────────────────────────────────────────────
 test('MIL-STD-1553B encodes valid odd-parity words & catches single-bit flip', () => {

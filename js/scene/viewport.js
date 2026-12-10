@@ -47,6 +47,7 @@ export class BusViewport3D {
     this.xray = true;
     this.showLabels = true;
     this.autoSpin = false;
+    this.showStores = true;
     this.selectedNodeId = null;
     this.hiddenProtocols = new Set();
 
@@ -111,6 +112,7 @@ export class BusViewport3D {
     this.modelData = buildVehicleModel(config.pack.modelType, config.variant.id);
     this.vehicleGroup.add(this.modelData.root);
     this.setXray(this.xray);
+    this.setStoresVisible(this.showStores);
 
     // 2. Build clickable 3D LRU/ECU nodes + floating labels
     for (const n of config.nodes) {
@@ -225,6 +227,15 @@ export class BusViewport3D {
     group.add(new THREE.Mesh(geo, mat));
   }
 
+  hasStores() {
+    return !!this.modelData?.anim.stores;
+  }
+
+  setStoresVisible(visible) {
+    this.showStores = visible;
+    if (this.modelData?.anim.stores) this.modelData.anim.stores.visible = visible;
+  }
+
   setXray(enabled) {
     this.xray = enabled;
     if (!this.modelData) return;
@@ -237,6 +248,10 @@ export class BusViewport3D {
     M.dark.depthWrite = !enabled;
     M.edge.opacity = enabled ? 0.50 : 0.16;
     if (M.rib) M.rib.opacity = enabled ? 0.26 : 0.0;
+    if (M.store) {
+      M.store.opacity = enabled ? 0.55 : 0.97;
+      M.store.depthWrite = !enabled;
+    }
   }
 
   setProtocolVisible(proto, visible) {
@@ -308,6 +323,15 @@ export class BusViewport3D {
       if (this.modelData.anim.wheels.length && pl.speedKph > 0.5) {
         const spin = dt * (pl.speedKph / 12);
         for (const w of this.modelData.anim.wheels) w.rotation.y -= spin;
+      }
+      // Afterburner plumes: lit past the 85% reheat gate (same gate the EJ200 DECU message reports)
+      if (this.modelData.anim.reheat.length) {
+        const ab = pl.running && (pl.throttle || 0) > 85;
+        const t = performance.now() * 0.02;
+        for (const [i, f] of this.modelData.anim.reheat.entries()) {
+          f.material.opacity = ab ? 0.5 + 0.12 * Math.sin(t + i * 1.7) : 0;
+          f.scale.y = ab ? 1 + 0.06 * Math.sin(t * 1.3 + i) : 1;
+        }
       }
     }
 

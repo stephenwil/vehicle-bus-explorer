@@ -51,6 +51,17 @@ try {
   await page.waitForTimeout(700);
   await page.screenshot({ path: path.join(outDir, 'qa_typhoon.png') });
 
+  // 3b. Typhoon variant loadouts: each variant hangs its own stores; Stores toggle hides them
+  for (const [variant, shot] of [['tranche3a', 'qa_typhoon_swing.png'], ['twin_seat', 'qa_typhoon_t3.png']]) {
+    await page.goto(`http://127.0.0.1:${port}/?vehicle=typhoon&variant=${variant}`, { waitUntil: 'networkidle' });
+    await page.waitForTimeout(650);
+    if (await page.isHidden('#btnStores')) throw new Error(`Stores button hidden on Typhoon ${variant}`);
+    await page.screenshot({ path: path.join(outDir, shot) });
+  }
+  await page.click('#btnStores');
+  await page.waitForTimeout(150);
+  await page.click('#btnStores');
+
   // 4. F-35B STOVL Lightning II — AS5643 Self-Healing Loop & VPC Decoder
   await page.goto(`http://127.0.0.1:${port}/?vehicle=f35&variant=f35b&scenario=f35_loop_heal`, { waitUntil: 'networkidle' });
   await page.waitForTimeout(750);
@@ -74,6 +85,8 @@ try {
     await page.selectOption('#selVehicle', vid);
     await page.waitForTimeout(220);
   }
+
+  if (!(await page.isHidden('#btnStores'))) throw new Error('Stores button should be hidden on vehicles without stores');
 
   console.log('UI SMOKE COMPLETE. Console/Page errors:', errs.length);
   if (errs.length) {

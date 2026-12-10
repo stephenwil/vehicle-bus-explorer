@@ -2,7 +2,7 @@
 // Coordinate convention: +X = Nose/Front, +Y = Up, +Z = Starboard/Right.
 // Uses multi-station lofted bodies, beveled side/top silhouettes, swept airfoil wings,
 // wrapped continuous tank tracks, and detailed spoked wheels for crisp X-Ray & Solid outlines.
-// Every model returns { root, hullMeshes, materials, anim: { rotors, props, turret, gun, wheels }, camDist }.
+// Every model returns { root, hullMeshes, materials, anim: { rotors, props, turret, gun, wheels, reheat, stores }, camDist }.
 
 import * as THREE from 'three';
 
@@ -46,6 +46,14 @@ function makeMaterials(domain, accentHex) {
       metalness: 0.55,
       transparent: true,
       opacity: 0.34,
+      depthWrite: false,
+    }),
+    store: new THREE.MeshStandardMaterial({
+      color: 0xd4dbe3,
+      roughness: 0.5,
+      metalness: 0.3,
+      transparent: true,
+      opacity: 0.55,
       depthWrite: false,
     }),
     edge: new THREE.LineBasicMaterial({ color: edgeColor, transparent: true, opacity: 0.48 }),
@@ -110,6 +118,14 @@ function addLoftedBody(parent, stations, mat, edgeMat, ribMat, hullList, profile
       const sinA = Math.sin(a);
       const cosA = Math.cos(a);
       const flatBot = st.flatBot ?? 0;
+      if (st.n) {
+        // Superellipse section (|y/h|^n + |z/w|^n = 1): squarer, slab-sided fighter fuselage
+        const e = 2 / st.n;
+        const cy = Math.sign(cosA) * Math.abs(cosA) ** e;
+        const sz = Math.sign(sinA) * Math.abs(sinA) ** e;
+        pts.push([st.x, st.y + cy * (cosA >= 0 ? ht : hb), sz * w]);
+        continue;
+      }
       let py = cosA >= 0 ? cosA * ht : cosA * hb;
       if (flatBot > 0 && cosA < -0.55) py = -hb * (1 - flatBot * 0.18);
       pts.push([st.x, st.y + py, sinA * w]);
@@ -344,84 +360,255 @@ function makeRotor(blades, radius, hubMat, bladeMat, chord = 0.2, sweptTip = fal
   return g;
 }
 
+// 8. Typhoon external stores (ported from avionics-databus-sim typhoon_3d.html).
+// Store sizes are in the old repo's frame and scaled by K; each store's origin is its axis centre.
+function storeMissile(K, len, r, mat) {
+  const g = new THREE.Group();
+  len *= K; r *= K;
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len * 0.85, 12), mat);
+  body.rotation.z = Math.PI / 2;
+  body.position.x = -len * 0.075;
+  g.add(body);
+  const nose = new THREE.Mesh(new THREE.ConeGeometry(r, len * 0.15, 12), mat);
+  nose.rotation.z = -Math.PI / 2;
+  nose.position.x = len * 0.425;
+  g.add(nose);
+  for (let i = 0; i < 4; i++) {
+    const f = new THREE.Mesh(new THREE.BoxGeometry(len * 0.12, 0.006, r * 3.2), mat);
+    f.position.x = -len * 0.38;
+    f.rotation.x = i * Math.PI / 2 + Math.PI / 4;
+    g.add(f);
+  }
+  g.userData.r = r;
+  return g;
+}
+function storeBomb(K, mat, seekerMat) { // Paveway IV: body, seeker nose, tail kit + canards
+  const g = new THREE.Group();
+  const b = new THREE.Mesh(new THREE.CylinderGeometry(K * 0.15, K * 0.13, K * 2.3, 14), mat);
+  b.rotation.z = Math.PI / 2;
+  g.add(b);
+  const n = new THREE.Mesh(new THREE.ConeGeometry(K * 0.15, K * 0.55, 14), seekerMat);
+  n.rotation.z = -Math.PI / 2;
+  n.position.x = K * 1.42;
+  g.add(n);
+  for (let i = 0; i < 4; i++) {
+    const a = i * Math.PI / 2 + Math.PI / 4;
+    const f = new THREE.Mesh(new THREE.BoxGeometry(K * 0.45, 0.006, K * 0.5), mat);
+    f.position.x = -K * 1.0; f.rotation.x = a; g.add(f);
+    const c = new THREE.Mesh(new THREE.BoxGeometry(K * 0.16, 0.006, K * 0.34), mat);
+    c.position.x = K * 0.95; c.rotation.x = a; g.add(c);
+  }
+  g.userData.r = K * 0.15;
+  return g;
+}
+function storeCruise(K, mat) { // Storm Shadow: flat-sided body, chisel nose, folded wing, tail fins
+  const g = new THREE.Group();
+  g.add(new THREE.Mesh(new THREE.BoxGeometry(K * 4.2, K * 0.46, K * 0.62), mat));
+  const n = new THREE.Mesh(new THREE.ConeGeometry(K * 0.4, K * 0.9, 4), mat);
+  n.rotation.set(Math.PI / 4, 0, -Math.PI / 2);
+  n.scale.set(1, 1, 0.75);
+  n.position.x = K * 2.55;
+  g.add(n);
+  const w = new THREE.Mesh(new THREE.BoxGeometry(K * 1.0, 0.02, K * 0.6), mat);
+  w.position.set(K * 0.2, K * 0.25, 0);
+  g.add(w);
+  for (const z of [-0.25, 0.25]) {
+    const f = new THREE.Mesh(new THREE.BoxGeometry(K * 0.4, K * 0.42, 0.012), mat);
+    f.position.set(-K * 1.9, -K * 0.1, K * z);
+    f.rotation.x = z > 0 ? -0.5 : 0.5;
+    g.add(f);
+  }
+  g.userData.r = K * 0.25;
+  return g;
+}
+function storePod(K, mat, headMat) { // Litening targeting pod with sensor ball
+  const g = new THREE.Group();
+  const b = new THREE.Mesh(new THREE.CylinderGeometry(K * 0.2, K * 0.2, K * 2.0, 14), mat);
+  b.rotation.z = Math.PI / 2;
+  g.add(b);
+  const h = new THREE.Mesh(new THREE.SphereGeometry(K * 0.2, 14, 10), headMat);
+  h.position.x = K * 1.0;
+  g.add(h);
+  g.userData.r = K * 0.2;
+  return g;
+}
+function storeTank(K, mat) { // 1000-litre drop tank
+  const g = new THREE.Group();
+  const m = new THREE.Mesh(new THREE.CapsuleGeometry(K * 0.28, K * 2.6, 6, 14), mat);
+  m.rotation.z = Math.PI / 2;
+  g.add(m);
+  g.userData.r = K * 0.28;
+  return g;
+}
+
+// Station layout from the old repo (x, z in its frame). Fuselage stations sit against the
+// belly; S7 is moved aft of the chin intake so the centreline tank no longer cuts through it.
+const TYPHOON_STATIONS = {
+  S1: { x: -4.35, z: -4.45, wing: true }, S2: { x: -3.75, z: -3.8, wing: true },
+  S3: { x: -3.1, z: -3.15, wing: true }, S4: { x: -2.4, z: -2.4, wing: true },
+  S5: { x: 0.8, z: -0.92, belly: -0.47 }, S6: { x: -4.5, z: -0.92, belly: -0.45 },
+  S7: { x: -2.45, z: 0, belly: -0.47 },
+  S8: { x: -4.5, z: 0.92, belly: -0.45 }, S9: { x: 0.8, z: 0.92, belly: -0.47 },
+  S10: { x: -2.4, z: 2.4, wing: true }, S11: { x: -3.1, z: 3.15, wing: true },
+  S12: { x: -3.75, z: 3.8, wing: true }, S13: { x: -4.35, z: 4.45, wing: true },
+};
+// Representative loadouts (not official configurations), one per variant.
+const TYPHOON_LOADOUTS = {
+  // Swing-role: 4 Paveway IV, 3 Meteor, 2 ASRAAM, Litening pod, 2 tanks
+  tranche3a: {
+    S1: 'ASRAAM', S13: 'ASRAAM', S2: 'Paveway IV', S3: 'Paveway IV', S11: 'Paveway IV', S12: 'Paveway IV',
+    S5: 'Meteor', S6: 'Meteor', S8: 'Meteor', S9: 'Litening', S4: 'Tank 1000L', S10: 'Tank 1000L',
+  },
+  // Deep strike: 2 Storm Shadow, 3 Meteor, 2 ASRAAM, Litening pod, centreline tank
+  tranche4_ecrs: {
+    S1: 'ASRAAM', S13: 'ASRAAM', S4: 'Storm Shadow', S10: 'Storm Shadow', S7: 'Tank 1000L',
+    S5: 'Meteor', S6: 'Meteor', S8: 'Meteor', S9: 'Litening',
+  },
+  // Ferry / conversion sortie: 3 tanks, 2 ASRAAM
+  twin_seat: { S1: 'ASRAAM', S13: 'ASRAAM', S4: 'Tank 1000L', S10: 'Tank 1000L', S7: 'Tank 1000L' },
+};
+
+function buildTyphoonStores(variantId, TX, K, wingY, M) {
+  const g = new THREE.Group();
+  g.name = 'stores';
+  const loadout = TYPHOON_LOADOUTS[variantId] || TYPHOON_LOADOUTS.tranche3a;
+  const make = {
+    'Meteor': () => storeMissile(K, 3.65, 0.09, M.store),
+    'ASRAAM': () => storeMissile(K, 2.9, 0.083, M.store),
+    'Paveway IV': () => storeBomb(K, M.store, M.dark),
+    'Storm Shadow': () => storeCruise(K, M.store),
+    'Litening': () => storePod(K, M.store, M.glass),
+    'Tank 1000L': () => storeTank(K, M.store),
+  };
+  const wingUnderside = wingY - 0.05;
+  for (const [id, sp] of Object.entries(TYPHOON_STATIONS)) {
+    const x = TX(sp.x), z = K * sp.z;
+    if (sp.wing) {
+      // Fixed wing pylon (fitted whether or not the station is loaded)
+      const pLen = K * (Math.abs(sp.z) > 4 ? 0.9 : 1.2);
+      addPart(g, new THREE.BoxGeometry(pLen, 0.09, 0.035), M.dark, [x, wingUnderside - 0.045, z], [0, 0, 0], M.edge);
+    }
+    const type = loadout[id];
+    if (!type) continue;
+    const s = make[type]();
+    const r = s.userData.r;
+    const y = sp.wing ? wingUnderside - 0.09 - r : sp.belly - r * 0.6; // belly stations are semi-recessed
+    s.position.set(x, y, z);
+    s.userData.station = id;
+    s.userData.store = type;
+    g.add(s);
+  }
+  return g;
+}
+
 // ── Main Builder (All 12 Vehicles) ───────────────────────────────────────────
 export function buildVehicleModel(modelType, variantId) {
   const root = new THREE.Group();
   const hullMeshes = [];
-  const anim = { rotors: [], props: [], turret: null, gun: null, wheels: [] };
+  const anim = { rotors: [], props: [], turret: null, gun: null, wheels: [], reheat: [], stores: null };
   const isAir = ['uh60', 'c17', 'c130j', 'ch47', 'typhoon', 'f35'].includes(modelType);
   const domain = isAir ? 'air' : (modelType === 'ranger' ? 'civil' : 'ground');
   const M = makeMaterials(domain);
   let camDist = 11.5;
 
   // ── 1. EUROFIGHTER TYPHOON ─────────────────────────────────────────────────
+  // Dimensions come from the standalone avionics-databus-sim Typhoon (typhoon_3d.html), which
+  // matches the real 15.96 m length / 10.95 m span. Its metre-ish frame is mapped into this
+  // viewer by TX(x) = 0.66·x + 0.37 and K = 0.66 on Y/Z, so the nose stays at x = 5.75 and the
+  // pack's LRU node positions keep lining up with the airframe.
   if (modelType === 'typhoon') {
     camDist = 11.4;
-    // 13-station sleek ogive radome -> dorsal spine -> twin-EJ200 aft fuselage
-    addLoftedBody(root, [
-      { x: 5.75, y: -0.02, w: 0.03, ht: 0.03, hb: 0.03 },
-      { x: 5.15, y: -0.02, w: 0.28, ht: 0.27, hb: 0.26 },
-      { x: 4.25, y: -0.01, w: 0.52, ht: 0.46, hb: 0.42 },
-      { x: 3.30, y: 0.02,  w: 0.62, ht: 0.54, hb: 0.48 },
-      { x: 2.35, y: 0.05,  w: 0.68, ht: 0.58, hb: 0.48, flatBot: 0.7 },
-      { x: 1.15, y: 0.06,  w: 0.76, ht: 0.64, hb: 0.52, flatBot: 0.8 },
-      { x: -0.35, y: 0.05, w: 0.84, ht: 0.66, hb: 0.50, flatBot: 0.8 },
-      { x: -1.95, y: 0.04, w: 0.88, ht: 0.62, hb: 0.46, flatBot: 0.8 },
-      { x: -3.25, y: 0.02, w: 0.84, ht: 0.56, hb: 0.44, flatBot: 0.8 },
-      { x: -3.95, y: 0.00, w: 0.78, ht: 0.46, hb: 0.40 },
-    ], M.hull, M.edge, M.rib, hullMeshes, 'round', 16);
+    const K = 0.66;
+    const TX = (x) => K * x + 0.37;
+    // Old-repo station rows: [x, half-width, half-height, centre-y] on a superellipse (n = 2.6)
+    const st = (rows) => rows.map(([x, w, h, yc]) => ({ x: TX(x), y: K * yc, w: K * w, ht: K * h, hb: K * h, n: 2.6 }));
 
-    // Sculpted teardrop bubble canopy (elongated for Typhoon T3 twin-seat)
+    // Radome + forward fuselage + centre/aft fuselage as one lofted body (18 old-repo stations)
+    addLoftedBody(root, st([
+      [8.15, 0.01, 0.01, 0], [7.8, 0.2, 0.19, 0], [7.3, 0.36, 0.34, 0.01], [6.7, 0.49, 0.46, 0.03],
+      [6.2, 0.57, 0.54, 0.04], [5.9, 0.62, 0.58, 0.05], [5.0, 0.7, 0.68, 0.08], [4.0, 0.75, 0.72, 0.1],
+      [3.0, 0.82, 0.72, 0.05], [2.0, 0.95, 0.7, 0], [1.0, 1.05, 0.68, -0.02], [0, 1.12, 0.66, -0.04],
+      [-2, 1.15, 0.64, -0.05], [-4, 1.12, 0.62, -0.05], [-5.5, 1.05, 0.58, -0.08], [-6.8, 0.98, 0.52, -0.1],
+      [-7.3, 0.95, 0.5, -0.1],
+    ]), M.hull, M.edge, M.rib, hullMeshes, 'round', 24);
+
+    // Bubble canopy. The old model used a squashed half-sphere; this keeps the lofted teardrop
+    // but sizes it from the old canopy (0.30 high, 0.29 half-width), stretched for the T3 two-seater.
     const twin = variantId === 'twin_seat';
+    const cy = 0.44;
     addLoftedBody(root, [
-      { x: 3.55, y: 0.44, w: 0.06, ht: 0.06, hb: 0.03 },
-      { x: 3.05, y: 0.48, w: 0.34, ht: 0.38, hb: 0.06 },
-      { x: twin ? 2.25 : 2.55, y: 0.52, w: 0.40, ht: 0.44, hb: 0.08 },
-      { x: twin ? 1.40 : 1.95, y: 0.50, w: 0.36, ht: 0.36, hb: 0.08 },
-      { x: twin ? 0.65 : 1.35, y: 0.46, w: 0.14, ht: 0.12, hb: 0.04 },
-    ], M.glass, M.edge, null, hullMeshes, 'canopy', 14);
+      { x: 3.75, y: cy, w: 0.04, ht: 0.03, hb: 0.02 },
+      { x: 3.45, y: cy, w: 0.24, ht: 0.20, hb: 0.04 },
+      { x: twin ? 2.95 : 3.05, y: cy, w: 0.30, ht: 0.31, hb: 0.05 },
+      { x: twin ? 2.05 : 2.55, y: cy, w: 0.30, ht: 0.31, hb: 0.05 },
+      { x: twin ? 1.45 : 2.05, y: cy - 0.02, w: 0.24, ht: 0.20, hb: 0.04 },
+      { x: twin ? 1.05 : 1.70, y: cy - 0.04, w: 0.10, ht: 0.06, hb: 0.03 },
+    ], M.glass, M.edge, null, hullMeshes, 'canopy', 16);
 
-    // Signature underside rectangular bifurcated chin intake + splitter lip
+    // Chin intake: old repo's 4.6 × 0.72 × 1.5 box (x 3.05 → -1.55), kept as a side profile with
+    // the raked splitter lip and a ramp blending back into the belly.
     const intakePts = [
-      [2.65, -0.32], [2.42, -0.78], [0.15, -0.74], [-0.45, -0.46], [2.55, -0.30],
+      [TX(3.05), -0.34], [TX(2.85), -0.81], [TX(0.2), -0.81], [TX(-1.55), -0.47], [TX(3.0), -0.32],
     ];
-    addPart(root, makeSideExtrude(intakePts, 1.04, 0.03), M.dark, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes);
+    addPart(root, makeSideExtrude(intakePts, K * 1.5, 0.03), M.dark, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes);
+    addPart(root, new THREE.PlaneGeometry(K * 1.36, K * 0.58), M.dark, [TX(3.06) - 0.01, -0.57, 0], [0, Math.PI / 2, 0]);
 
-    // Compound swept delta wing (authentic 53° leading-edge sweep, airfoil section)
+    // Compound delta wing from the old planform [1.6,.9] [-4.55,5.45] [-6.25,5.45] [-6.65,.9]:
+    // 53° leading-edge sweep, span 7.2 vs length 10.7 (real ratio 0.69).
+    const wingY = -0.2;
     addSweptWingPair(root, {
-      xRootLe: 1.65, xRootTe: -3.55, zRoot: 0.72, yRoot: -0.08,
-      xTipLe: -2.05, xTipTe: -3.42, zTip: 4.25, yTip: -0.10,
-      tRoot: 0.24, tTip: 0.08,
+      xRootLe: TX(1.6), xRootTe: TX(-6.65), zRoot: K * 0.9, yRoot: wingY,
+      xTipLe: TX(-4.55), xTipTe: TX(-6.25), zTip: K * 5.45, yTip: wingY,
+      tRoot: 0.2, tTip: 0.06,
     }, M.accent, M.edge, hullMeshes);
 
-    // Wingtip Praetorian DASS ESM/ECM pods (flush on delta wingtips)
+    // Praetorian DASS ESM/ECM wingtip pods (old capsule r 0.12, length 1.74 at x -5.3)
     for (const s of [1, -1]) {
+      const px = TX(-5.3), half = K * 0.87, r = K * 0.12;
       const pod = addLoftedBody(root, [
-        { x: -1.65, y: -0.10, w: 0.03, ht: 0.03, hb: 0.03 },
-        { x: -2.05, y: -0.10, w: 0.11, ht: 0.11, hb: 0.11 },
-        { x: -3.40, y: -0.10, w: 0.11, ht: 0.11, hb: 0.11 },
-        { x: -3.72, y: -0.10, w: 0.04, ht: 0.04, hb: 0.04 },
+        { x: px + half, y: wingY, w: 0.01, ht: 0.01, hb: 0.01 },
+        { x: px + half - 0.08, y: wingY, w: r, ht: r, hb: r },
+        { x: px - half + 0.10, y: wingY, w: r, ht: r, hb: r },
+        { x: px - half, y: wingY, w: 0.03, ht: 0.03, hb: 0.03 },
       ], M.dark, M.edge, null, hullMeshes, 'round', 10);
-      pod.position.z = s * 4.25;
+      pod.position.z = s * K * 5.45;
     }
 
-    // Forward swept active canards (foreplanes)
+    // All-moving canards from the old planform [4.35,.7] [3.4,2.05] [3.0,2.05] [3.2,.7]
     addSweptWingPair(root, {
-      xRootLe: 3.55, xRootTe: 2.72, zRoot: 0.56, yRoot: 0.12,
-      xTipLe: 2.98, xTipTe: 2.54, zTip: 1.58, yTip: 0.16,
-      tRoot: 0.08, tTip: 0.04,
+      xRootLe: TX(4.35), xRootTe: TX(3.2), zRoot: K * 0.7, yRoot: K * 0.12,
+      xTipLe: TX(3.4), xTipTe: TX(3.0), zTip: K * 2.05, yTip: K * 0.12,
+      tRoot: 0.06, tTip: 0.03,
     }, M.accent, M.edge, hullMeshes);
 
-    // Tall swept trapezoidal single vertical fin + top ECM fairing
-    const finPts = [
-      [-1.75, 0.56], [-3.42, 2.55], [-4.02, 2.55], [-3.82, 0.44],
-    ];
-    addPart(root, makeSideExtrude(finPts, 0.14, 0.025), M.accent, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes);
+    // Single swept fin from the old side profile [-3.7,.55] [-6.55,3.35] [-7.45,3.35] [-7.55,.55]
+    const finPts = [[TX(-3.7), K * 0.55], [TX(-6.55), K * 3.35], [TX(-7.45), K * 3.35], [TX(-7.55), K * 0.55]];
+    addPart(root, makeSideExtrude(finPts, K * 0.12, 0.02), M.accent, [0, 0, 0], [0, 0, 0], M.edge, hullMeshes);
 
-    // Twin EJ200 convergent-divergent exhaust nozzles
-    for (const z of [0.38, -0.38]) {
-      addPart(root, new THREE.CylinderGeometry(0.28, 0.34, 0.82, 14), M.dark, [-4.32, -0.02, z], [0, 0, Math.PI / 2], M.edge, hullMeshes);
+    // Twin EJ200 con-di nozzles (old r 0.40/0.44, length 0.9 at x -7.65, z ±0.48) with dark cores
+    // and afterburner plumes that the viewport lights up when throttle passes the reheat gate.
+    for (const z of [K * 0.48, -K * 0.48]) {
+      addPart(root, new THREE.CylinderGeometry(K * 0.4, K * 0.44, K * 0.9, 20, 1, true), M.dark,
+        [TX(-7.65), K * -0.12, z], [0, 0, Math.PI / 2], M.edge, hullMeshes);
+      addPart(root, new THREE.CircleGeometry(K * 0.36, 20), M.dark, [TX(-7.5), K * -0.12, z], [0, -Math.PI / 2, 0]);
+      const flameMat = new THREE.MeshBasicMaterial({
+        color: 0xff8a3d, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false,
+      });
+      const flame = new THREE.Mesh(new THREE.ConeGeometry(K * 0.34, K * 2.6, 20, 1, true), flameMat);
+      flame.rotation.z = Math.PI / 2;
+      flame.position.set(TX(-9.4), K * -0.12, z);
+      root.add(flame);
+      anim.reheat.push(flame);
     }
+
+    // Retractable air-to-air refuelling probe, starboard forward fuselage (shown retracted, as in the old repo)
+    addPart(root, new THREE.CylinderGeometry(K * 0.035, K * 0.035, K * 1.3, 10), M.dark,
+      [TX(4.9), K * 0.62, K * 0.5], [0, 0, Math.PI / 2], M.edge, hullMeshes);
+    addPart(root, new THREE.SphereGeometry(K * 0.06, 10, 8), M.dark, [TX(4.9) + K * 0.65, K * 0.62, K * 0.5]);
+
+    // External stores on the 13 hardpoints, with a representative loadout per variant.
+    anim.stores = buildTyphoonStores(variantId, TX, K, wingY, M);
+    root.add(anim.stores);
 
   // ── 2. F-35 LIGHTNING II (A / B STOVL / C CARRIER) ─────────────────────────
   } else if (modelType === 'f35') {
