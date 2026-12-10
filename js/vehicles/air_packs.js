@@ -3,7 +3,7 @@
 
 import { registerVehiclePack } from '../core/pack_registry.js';
 import { computeWarnings } from '../core/warnings.js';
-import { packU16, makeStandardAirControls, makeCommonFaults } from './shared.js';
+import { packU16, makeStandardAirControls, makeCommonFaults, markDump, dumpDrained, dumpPeakRose, showSilentFrame, silentFrameShown } from './shared.js';
 
 // ── 1. UH-60 BLACK HAWK ──────────────────────────────────────────────────────
 registerVehiclePack({
@@ -47,7 +47,7 @@ registerVehiclePack({
         {
           id: 'dap_1760_sms', name: 'ESSS Stores Poll / Arm', bus: 'b1760_sms', src: 'mc', dst: ['esss'], periodMs: 260,
           build: (pl) => ({
-            station: 14, sa: 12, storeType: 'AGM-114R',
+            xfer: 'BC_RT', station: 14, sa: 12, storeType: 'AGM-114R',
             headerWord: pl.masterArm ? 0xA1FF : 0xA100,
             payloadWords: [pl.storesRemaining, packU16(pl.headingDeg, 10), pl.masterArm ? 0x0001 : 0x0000],
             summary: `AGM-114R ×${pl.storesRemaining} · ${pl.masterArm ? 'ARMED / CONSENT' : 'SAFE'}`,
@@ -182,7 +182,7 @@ registerVehiclePack({
     {
       id: 'uh60_ase', name: 'CMWS / ASE Threat Heartbeat', bus: 'b1553_flt', src: 'ase', dst: ['mc'], periodMs: 280,
       build: () => ({
-        rt: 9, tr: 1, sa: 8, dataWords: [0x001E, 0x001E, 0x0001],
+        rt: 9, tr: 1, sa: 8, xfer: 'RT_BC', dataWords: [0x001E, 0x001E, 0x0001],
         summary: 'CMWS Nominal · 30 Chaff / 30 Flare · 0 Threats',
         signals: { ase: { label: 'ASE / CMWS', value: 'ARMED', formatted: 'NOMINAL (30F/30C)', unit: '' } },
       }),
@@ -243,7 +243,7 @@ registerVehiclePack({
       name: 'UH-60 Bus Architecture Tour',
       summary: 'Trace the Black Hawk flight-control, navigation, mission-computer and EO/IR paths; inspect AFCS-to-FADEC RT-to-RT traffic.',
       steps: [
-        { title: 'Flight / Engine 1553B', text: 'The mission computer schedules flight commands while FADEC returns torque and rotor-state telemetry. Inspect the separate AFCS-to-FADEC RT-to-RT transaction.', evidence: 'The selected scope frame shows RT-to-RT command words, both terminal responses and the data transfer.', tab: 'wire', focus: { buses: ['b1553_flt'], nodes: ['mc', 'afcs', 'fadec', 'ase'] }, camera: 'top', select: { msgId: 'uh60_afcs_fadec' }, scope: true, expect: (s) => s.selectedFrame?.decoded?.xfer === 'RT_RT' },
+        { title: 'Flight / Engine 1553B', text: 'Addresses, rates and message names are illustrative, built from public sources. The mission computer schedules flight commands while FADEC returns torque and rotor-state telemetry. Inspect the separate AFCS-to-FADEC RT-to-RT transaction.', evidence: 'The selected scope frame shows RT-to-RT command words, both terminal responses and the data transfer.', tab: 'wire', focus: { buses: ['b1553_flt'], nodes: ['mc', 'afcs', 'fadec', 'ase'] }, camera: 'top', waitFor: (s) => s.log.some(f => f.msgId === 'uh60_afcs_fadec'), waitText: 'Waiting for the next AFCS → FADEC RT-to-RT transfer…', select: { msgId: 'uh60_afcs_fadec' }, scope: true, expect: (s) => s.selectedFrame?.decoded?.xfer === 'RT_RT' },
         { title: 'EGI / CNS ARINC 429', text: 'The EGI sends navigation words to mission and cockpit systems over its separate one-way ARINC 429 link.', evidence: 'Follow the EGI connection; it is separate from the redundant flight-control bus.', tab: 'wire', focus: { buses: ['a429_nav'], nodes: ['egi', 'mc', 'caas'] }, camera: 'iso' },
         { title: 'CAAS Mission Ethernet', text: 'The CAAS displays and tactical datalink attach to the mission Ethernet backbone, which receives selected data through the mission computer gateway.', evidence: 'The cyan GbE backbone is a mission-system path, not the safety-critical 1553B control bus.', tab: 'wire', focus: { buses: ['gbe_caas'], nodes: ['mc', 'caas', 'link16'] }, camera: 'side' },
         { title: 'EO/IR ARINC 818', text: 'The nose FLIR video stream uses a dedicated high-rate optical link into the cockpit and mission computer.', evidence: 'The fiber path carries video independently of the 1553B control transactions.', tab: 'wire', focus: { buses: ['a818_eoir'], nodes: ['eoir', 'caas', 'mc'] }, camera: 'iso' },
@@ -254,7 +254,7 @@ registerVehiclePack({
       name: 'UH-60 Bus Load & Frame Overrun',
       summary: 'Compare spare-time maintenance transfers with an immediate burst that exceeds a 12.5 ms minor frame.',
       steps: [
-        { title: 'Maintenance Dump in Spare Time', text: 'Queue eight aperiodic 32-word transfers with the spare-time policy. The BC schedule inserts them only into unused minor-frame capacity.', evidence: 'The load meter peaks while the batch drains, with no frame overrun.', tab: 'wire', focus: { buses: ['b1553_flt'], nodes: ['mc', 'fadec'] }, camera: 'top', action: (s) => s.queueAperiodic('b1553_flt', 'uh60_maint_dump', { policy: 'spare', count: 8 }), waitFor: (s) => s.busState.get('b1553_flt').scheduler.spareQueued() === 0 && s.log.some(f => f.msgId === 'uh60_maint_dump'), waitText: 'Waiting for the spare-time dump to drain…', select: { busId: 'b1553_flt', msgId: 'uh60_maint_dump' }, scope: true, expect: (s) => s.getBusTiming('b1553_flt').overruns === 0 && s.getBusTiming('b1553_flt').peakLoadPct > 0 },
+        { title: 'Maintenance Dump in Spare Time', text: 'Queue eight aperiodic 32-word transfers with the spare-time policy. The BC schedule inserts them only into unused minor-frame capacity.', evidence: 'The load meter peaks while the batch drains, with no frame overrun.', tab: 'wire', focus: { buses: ['b1553_flt'], nodes: ['mc', 'fadec'] }, camera: 'top', action: (s) => { markDump(s, 'b1553_flt'); s.queueAperiodic('b1553_flt', 'uh60_maint_dump', { policy: 'spare', count: 8 }); }, waitFor: (s) => dumpDrained(s, 'b1553_flt', 'uh60_maint_dump'), waitText: 'Waiting for the spare-time dump to drain…', select: { busId: 'b1553_flt', msgId: 'uh60_maint_dump' }, scope: true, expect: (s) => s.getBusTiming('b1553_flt').overruns === 0 && dumpPeakRose(s, 'b1553_flt') },
         { title: 'Immediate Burst Overruns the Frame', text: 'The same payload is sent immediately. The simulator carries the late start into the following minor frame and marks the overrun rather than dropping the burst.', evidence: 'Inspect the selected bus timeline after the overrun condition is reached.', tab: 'wire', action: (s) => s.queueAperiodic('b1553_flt', 'uh60_maint_dump', { policy: 'immediate', count: 24 }), waitFor: (s) => s.getBusTiming('b1553_flt').overruns > 0, waitText: 'Waiting for the immediate burst to exceed the minor-frame budget…', select: { busId: 'b1553_flt', msgId: 'uh60_maint_dump' }, scope: true, expect: (s) => s.getBusTiming('b1553_flt').overruns > 0 && s.selectedFrame?.msgId === 'uh60_maint_dump' },
       ],
     },
@@ -264,7 +264,8 @@ registerVehiclePack({
       summary: 'Follow primary-BC loss, the silent interval, and the backup AFCS resuming the flight schedule.',
       steps: [
         { title: 'Mission Computer BC Fails', text: 'The primary mission-computer BC stops issuing commands. The simulation pauses during the silent interval so the WARNING can be inspected before takeover.', evidence: 'The caution/warning panel marks the silent BC condition as a WARNING.', tab: 'display', focus: { buses: ['b1553_flt'], nodes: ['mc', 'afcs', 'fadec'] }, action: (s, app) => { s.toggleFault('bc_fail:b1553_flt', true); app.setPaused(true); }, expect: (s) => computeWarnings(s).some(w => w.level === 'WARNING' && w.text === `${s.busState.get('b1553_flt').name} BC SILENT`) },
-        { title: 'AFCS Backup BC Takes Control', text: 'Resume the simulation. After three missed 12.5 ms minor frames, the AFCS takes control and the flight/engine schedule resumes.', evidence: 'The BC FAIL warning clears and the caution/warning panel now shows BACKUP BC.', tab: 'display', action: (s, app) => app.setPaused(false), waitFor: (s) => s.busState.get('b1553_flt').bcFail?.tookOver === true, waitText: 'Waiting for the backup BC to take control…', expect: (s) => s.busState.get('b1553_flt').activeBc === 'afcs' && computeWarnings(s).some(w => w.level === 'CAUTION' && w.text === `${s.busState.get('b1553_flt').name} BACKUP BC`) },
+        { title: 'Silent Minor Frames on the Timeline', text: 'Still paused, the simulation steps one 12.5 ms minor frame at a time. With no BC issuing commands, no RT may talk, so the flight/engine bus carries nothing at all.', evidence: 'On the Wire tab, the flight bus frame timeline reads "frame #N idle": the minor frame since BC FAILED carried no transactions, and the newest frame on this bus (selected in the scope) predates the failure.', tab: 'wire', action: (s, app) => { app.setPaused(true); showSilentFrame(s, 'b1553_flt'); }, waitFor: (s) => silentFrameShown(s, 'b1553_flt') || !s.busState.get('b1553_flt').bcFail || s.busState.get('b1553_flt').bcFail.tookOver, waitText: 'Waiting for a missed minor frame to close…', select: { busId: 'b1553_flt' }, scope: true, expect: (s) => silentFrameShown(s, 'b1553_flt') && s.selectedFrame?.busId === 'b1553_flt' && s.selectedFrame.ts <= s.busState.get('b1553_flt').bcFail.atSec },
+        { title: 'AFCS Backup BC Takes Control', text: 'Resume the simulation. After three missed 12.5 ms minor frames, the AFCS takes control and the flight/engine schedule resumes.', evidence: 'The BC SILENT warning clears and the caution/warning panel now shows BACKUP BC.', tab: 'display', action: (s, app) => app.setPaused(false), waitFor: (s) => s.busState.get('b1553_flt').bcFail?.tookOver === true, waitText: 'Waiting for the backup BC to take control…', expect: (s) => s.busState.get('b1553_flt').activeBc === 'afcs' && computeWarnings(s).some(w => w.level === 'CAUTION' && w.text === `${s.busState.get('b1553_flt').name} BACKUP BC`) },
         { title: 'Inspect the Takeover Log', text: 'The controller handoff is also recorded as a system event in the Bus Log.', evidence: 'Find the BACKUP BC line showing the AFCS took control.', tab: 'log', expect: (s) => s.log.some(f => f.tag === 'BACKUP BC' && /AFCS/.test(f.summary)) },
         { title: 'Restore Primary Control', text: 'Clear the injected BC failure and return the bus to its baseline controller.', tab: 'controls', action: (s) => s.repairAllFaults() },
       ],

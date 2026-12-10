@@ -418,7 +418,11 @@ export class BusSimEngine {
   stepOneFrame() {
     let earliest = Infinity;
     for (const bs of this.busState.values()) {
-      if (bs.bcFail?.pending) earliest = Math.min(earliest, bs.bcFail.takeoverSec);
+      // a silent bus still has minor frames: step through each empty one up to the takeover boundary
+      if (bs.bcFail?.pending) {
+        const nextMinorSec = (Math.floor(Math.round(this.simTime * 1e6) / TIMING.MINOR_US) + 1) * TIMING.MINOR_US / 1e6;
+        earliest = Math.min(earliest, bs.bcFail.takeoverSec, nextMinorSec);
+      }
       if (!this._busSilent(bs)) earliest = Math.min(earliest, bs.scheduler.nextDueSec(this.simTime));
     }
     const delta = Number.isFinite(earliest) ? Math.max(0.002, earliest - this.simTime + 0.0002) : 0.025;
@@ -660,6 +664,22 @@ export class BusSimEngine {
     return wireUs;
   }
 
+  // 1553 family: the terminals that must answer with a status word for this transfer. A terminal that
+  // only listens (e.g. a second reader of an RT→BC transfer) never answers, so its silence cannot fail it.
+  //   BC_RT / MODE: the addressed RT(s); RT_BC: the transmitting RT; RT_RT: transmitter and receiver(s);
+  //   BCAST: nobody. Without an explicit xfer, a message sent by the BC is a command, anything else an RT read.
+  _1553Responders(bs, msg, sourceId, built) {
+    const isBc = (id) => id === bs.activeBc || id === bs.bcNode;
+    const addressed = () => msg.dst.filter(id => !isBc(id));
+    switch (built.xfer) {
+      case 'BCAST': return [];
+      case 'RT_BC': return [sourceId];
+      case 'RT_RT': return [sourceId, ...addressed().filter(id => id !== sourceId)];
+      case 'BC_RT': case 'MODE': return addressed();
+      default: return isBc(sourceId) ? addressed() : [sourceId];
+    }
+  }
+
   _transmitMessage(msg, spawnVisuals, isGatewayCopy = false, tsSec = this.simTime) {
     const bs = this.busState.get(msg.bus);
     if (!bs) return;
@@ -750,9 +770,12 @@ export class BusSimEngine {
     // 1553 family: an RT that does not answer (no_resp) or cannot hear (stub open) times out the transaction
     const built = msg.build(this.plant, this);
     const rtDown = (id) => { const n = this.nodeState.get(id); return !!n && (n.noResp || n.stubOpen); };
-    const noResp = is1553 && built.xfer !== 'BCAST' && (rtDown(sourceId) || msg.dst.some(rtDown));
+    const responders = is1553 ? this._1553Responders(bs, msg, sourceId, built) : [];
+    // a stubbed data source is never heard, whatever the transfer type (BCAST excepted: it never times out)
+    const srcStubbed = is1553 && built.xfer !== 'BCAST' && srcNode.stubOpen;
+    const downId = srcStubbed ? sourceId : responders.find(rtDown);
+    const noResp = downId !== undefined;
     if (noResp) {
-      const downId = rtDown(sourceId) ? sourceId : msg.dst.find(rtDown);
       const dn = this.nodeState.get(downId);
       errReason = `No response from ${dn.short || dn.name}${dn.rt !== undefined ? ` (RT ${dn.rt})` : ''} on Bus ${bs.activeChannel}: status timeout`;
     }

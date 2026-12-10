@@ -43,6 +43,25 @@ test('1553 RT-to-RT fails when its destination terminal does not answer', () => 
   assert.equal(frame.decoded.noResponse, true);
   assert.match(frame.errReason, /No response from T700 FADEC/);
 });
+test('1553 RT-to-BC read only needs its transmitting RT: a silent listener does not fail it', () => {
+  const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('uh60'), 'uh60m');
+  sim.toggleFault('no_resp:afcs', true);   // AFCS listens to uh60_fadec but never has to answer it
+  for (let i = 0; i < 20; i++) sim.tick(0.05);
+  const reads = sim.log.filter(e => e.msgId === 'uh60_fadec');
+  assert.ok(reads.length > 0);
+  assert.ok(reads.every(e => e.ok && !e.decoded.noResponse && !e.isRetry), 'FADEC reads stay ok');
+  assert.equal(sim.getSignal('torque').status, 'OK');
+  // the AFCS command (BC_RT to the AFCS) and the AFCS → FADEC RT-to-RT (AFCS transmits) do time out
+  assert.ok(sim.log.some(e => e.msgId === 'uh60_afcs' && e.decoded?.noResponse));
+  assert.ok(sim.log.some(e => e.msgId === 'uh60_afcs_fadec' && e.decoded?.noResponse));
+});
+test('1553 no-response: a stubbed listener does not fail an RT-to-BC read either', () => {
+  const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('uh60'), 'uh60m');
+  sim.toggleFault('stub:afcs', true);
+  for (let i = 0; i < 20; i++) sim.tick(0.05);
+  const reads = sim.log.filter(e => e.msgId === 'uh60_fadec');
+  assert.ok(reads.length > 0 && reads.every(e => e.ok));
+});
 test('CAN error frames: active flag is dominant, passive is recessive', () => {
   assert.deepEqual(encodeCanErrorFrame({ errorType: 'CRC', passive: false }).wireBits.slice(0, 6), [0, 0, 0, 0, 0, 0]);
   assert.deepEqual(encodeCanErrorFrame({ errorType: 'CRC', passive: true }).wireBits.slice(0, 6), [1, 1, 1, 1, 1, 1]);

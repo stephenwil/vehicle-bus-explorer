@@ -97,6 +97,7 @@ function loadActiveVehicle(resetScenario = true) {
   populateVariantSelect(pack);
 
   sim.loadVehicle(pack, currentVariantId);
+  setSimulationPaused(false);   // R11: a scenario may have paused the sim; every vehicle/variant load runs it again
   viewport.loadConfig(sim.config);
   $('btnStores').hidden = !viewport.hasStores();
   viewport.resize();
@@ -568,6 +569,7 @@ function stopScenario() {
   activeScenario = null;
   scenarioStepIdx = 0;
   stepSelectDone = true;
+  setSimulationPaused(false);   // R11: leaving a scenario always leaves the sim running
   viewport.focus(null);
   $('scenBanner').style.display = 'none';
   $('btnScenNext').disabled = false;
@@ -582,11 +584,7 @@ $('btnPause').onclick = () => {
   setSimulationPaused(!sim.paused);
 };
 $('btnStep').onclick = () => {
-  if (!sim.paused) {
-    sim.paused = true;
-    $('btnPause').textContent = '▶ Run';
-    $('btnPause').classList.add('on');
-  }
+  if (!sim.paused) setSimulationPaused(true);
   sim.stepOneFrame();
   renderBusLog(true);
   renderDisplay();

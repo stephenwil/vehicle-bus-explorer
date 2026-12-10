@@ -273,7 +273,21 @@ try {
   await page.waitForFunction(() => window.__vbe.sim.paused && !window.__vbe.sim.busState.get('b1553_flt').bcFail?.tookOver, { timeout: 5000 });
   await page.waitForFunction(() => document.querySelector('#cwPanel').innerText.includes('BC SILENT'));
   if (!(await page.innerText('#cwPanel')).includes('WARNING')) throw new Error('BC silent state did not render as a WARNING');
-  await page.click('#btnScenNext');
+  await page.click('#btnScenNext');   // step 2: silent minor frames on the Wire tab timeline, still paused
+  await page.waitForFunction(() => !document.querySelector('#btnScenNext').disabled, { timeout: 5000 });
+  await page.waitForTimeout(300);
+  const silentEvidence = await page.evaluate(() => {
+    const sim = window.__vbe.sim, bs = sim.busState.get('b1553_flt'), t = sim.getBusTiming('b1553_flt');
+    return {
+      paused: sim.paused, silent: !!bs.bcFail && !bs.bcFail.tookOver, empty: t.current.length === 0,
+      wire: document.querySelector('#pane-wire').classList.contains('on'), selectedBus: sim.selectedFrame?.busId,
+    };
+  });
+  if (!(silentEvidence.paused && silentEvidence.silent && silentEvidence.empty && silentEvidence.wire && silentEvidence.selectedBus === 'b1553_flt')) {
+    throw new Error('UH-60 takeover silent-frame step did not show an empty flight-bus frame on the Wire tab: ' + JSON.stringify(silentEvidence));
+  }
+  await page.screenshot({ path: path.join(outDir, 'qa_uh60_bc_silent.png') });
+  await page.click('#btnScenNext');   // step 3: resume, backup BC takes over
   await page.waitForFunction(() => window.__vbe.sim.busState.get('b1553_flt').bcFail?.tookOver === true, { timeout: 5000 });
   await page.waitForFunction(() => document.querySelector('#cwPanel').innerText.includes('BACKUP BC'));
   const takeoverEvidence = await page.evaluate(() => ({
@@ -284,6 +298,29 @@ try {
     throw new Error('UH-60 takeover scenario did not show the backup BC caution: ' + JSON.stringify(takeoverEvidence));
   }
   await page.screenshot({ path: path.join(outDir, 'qa_uh60_bc_takeover.png') });
+
+  // R11: a scenario may pause the sim, but Exit and any vehicle load must leave it running
+  const runningState = () => page.evaluate(() => ({ paused: window.__vbe.sim.paused, label: document.querySelector('#btnPause').textContent }));
+  const assertRunning = async (when) => {
+    const st = await runningState();
+    if (st.paused || !st.label.includes('Pause')) throw new Error(`sim not running after ${when}: ${JSON.stringify(st)}`);
+  };
+  await page.evaluate(() => window.__vbe.startScenario('uh60_bc_takeover'));
+  await page.waitForFunction(() => window.__vbe.sim.paused);
+  await page.click('#btnScenExit');
+  await assertRunning('scenario Exit');
+  await page.evaluate(() => window.__vbe.startScenario('uh60_bc_takeover'));
+  await page.waitForFunction(() => window.__vbe.sim.paused);
+  await page.selectOption('#selVehicle', 'typhoon');
+  await page.waitForTimeout(300);
+  await assertRunning('a vehicle switch');
+  await page.selectOption('#selVehicle', 'uh60');
+  await page.waitForTimeout(300);
+  await page.evaluate(() => window.__vbe.startScenario('uh60_bc_takeover'));
+  await page.waitForFunction(() => window.__vbe.sim.paused);
+  await page.selectOption('#selVariant', 'mh60m_dap');
+  await page.waitForTimeout(300);
+  await assertRunning('a variant switch');
 
   // 9. Decoder additions: 1553 mode code (MC17 broadcast sync) and CAN error frame
   await page.goto(`http://127.0.0.1:${port}/?vehicle=uh60`, { waitUntil: 'networkidle' });

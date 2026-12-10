@@ -30,6 +30,17 @@ test('Typhoon and UH-60 include the four bus-teaching walkthroughs', () => {
   }
 });
 
+test('bus-load spare-time expect fails when no dump was actually sent', () => {
+  for (const [packId, variantId] of [['typhoon', 'tranche3a'], ['uh60', 'uh60m']]) {
+    const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack(packId), variantId);
+    const step = sim.config.scenarios.find(sc => sc.id.endsWith('bus_load')).steps[0];
+    sim.queueAperiodic = () => true;   // the action runs, but nothing is queued
+    step.action(sim, {});
+    for (let i = 0; i < 100; i++) sim.tick(0.02);
+    assert.equal(step.expect(sim), false, `${packId} spare-time expect must need the dump to raise the peak load`);
+  }
+});
+
 test('waitFor blocks until the condition holds', () => {
   const sim = new BusSimEngine(); sim.loadVehicle(getVehiclePack('uh60'), 'uh60m');
   const sc = { id: 't', steps: [{ title: 'cut', text: '', action: (s) => s.toggleFault('cut_1553_a', true), waitFor: (s) => s.log.some(e => e.isFailover) }] };

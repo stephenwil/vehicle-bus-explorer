@@ -175,7 +175,7 @@ function drawTimeline(canvas, bs, tm, sim, onSelectFrame) {
     if (isSel) { ctx.strokeStyle = '#fff'; ctx.strokeRect(x - 0.5, top + 2.5, bw + 1, bh - 5); }
     canvas._hits.push({ x, w: Math.max(bw, 4), tx });
   });
-  if (!shown.length) { ctx.fillStyle = '#64748b'; ctx.textAlign = 'center'; ctx.fillText('no frame closed yet', w / 2, top + bh / 2 + 3); }
+  if (!shown.length) { ctx.fillStyle = '#64748b'; ctx.textAlign = 'center'; ctx.fillText(tm.frameIdx > 0 ? `frame #${tm.frameIdx} idle: no transactions` : 'no frame closed yet', w / 2, top + bh / 2 + 3); }
   ctx.fillStyle = '#64748b'; ctx.textAlign = 'left';
   if (!(canvas._busy && !tm.current.length)) ctx.fillText('0', x0, h - 3);
   ctx.textAlign = 'right'; ctx.fillText(fmtUs(spanUs), w - 6, h - 3);
