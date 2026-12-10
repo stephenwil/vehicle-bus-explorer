@@ -358,16 +358,32 @@ function renderInspector() {
 }
 
 // ── Faults & Scenarios Panes ─────────────────────────────────────────────────
+// Collapsible sections: Vehicle (pack faults), then one per bus, then Nodes. Open state survives re-renders.
+const openFaultGroups = new Set(['Vehicle']);
 function renderFaults() {
-  const list = sim.config.faults;
-  $('faultGrid').innerHTML = list.map(f => {
-    const on = sim.activeFaults.has(f.id);
-    return `<button class="b fault-btn ${on ? 'err-btn' : ''}" data-fid="${f.id}" type="button">
-      <b>${on ? '● ' : ''}${f.label}</b>
-      <small>${f.cat} · ${f.effect}</small>
-    </button>`;
+  const groups = new Map();
+  for (const f of sim.config.faults) {
+    const g = f.group || 'Vehicle';
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push(f);
+  }
+  $('faultGrid').innerHTML = Array.from(groups, ([g, list]) => {
+    const nOn = list.filter(f => sim.activeFaults.has(f.id)).length;
+    return `<details class="fault-sec" data-group="${g}" ${openFaultGroups.has(g) ? 'open' : ''}>
+      <summary>${g} <small>${list.length} fault${list.length === 1 ? '' : 's'}${nOn ? ` · <span class="ovr">${nOn} active</span>` : ''}</small></summary>
+      <div class="fault-sec-grid">${list.map(f => {
+        const on = sim.activeFaults.has(f.id);
+        return `<button class="b fault-btn ${on ? 'err-btn' : ''}" data-fid="${f.id}" type="button">
+        <b>${on ? '● ' : ''}${f.label}</b>
+        <small>${f.cat} · ${f.effect}</small>
+      </button>`;
+      }).join('')}</div>
+    </details>`;
   }).join('');
 
+  $('faultGrid').querySelectorAll('details.fault-sec').forEach(d => {
+    d.ontoggle = () => { if (d.open) openFaultGroups.add(d.dataset.group); else openFaultGroups.delete(d.dataset.group); };
+  });
   $('faultGrid').querySelectorAll('button[data-fid]').forEach(btn => {
     btn.onclick = () => {
       sim.toggleFault(btn.dataset.fid);

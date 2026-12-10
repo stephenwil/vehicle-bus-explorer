@@ -19,7 +19,11 @@ import {
   encodeArinc818,
 } from './bus_protocols.js';
 import { resolveVariantConfig } from './pack_registry.js';
-import { createBusScheduler } from './bus_scheduler.js';
+import { createBusScheduler, TIMING } from './bus_scheduler.js';
+import {
+  buildFaultCatalog, busControllerOf, isValidFaultId, resolveFaultTargets,
+  FAMILY_1553, CAN_PROTOCOLS, BC_TAKEOVER_MINORS, TERM_EVERY, NOISE_EVERY,
+} from './fault_catalog.js';
 
 export const MAX_LOG = 400;
 export const MAX_BUS_HISTORY = 48;
@@ -57,6 +61,7 @@ export class BusSimEngine {
 
   loadVehicle(pack, variantId) {
     this.config = resolveVariantConfig(pack, variantId);
+    this.config.faults = buildFaultCatalog(this.config);   // pack faults ('Vehicle') then generated ones
     this.simTime = 0;
     this.frameSeq = 0;
     this.activeFaults.clear();
@@ -112,6 +117,13 @@ export class BusSimEngine {
         canMode: 'ERROR-ACTIVE',
         switchFailed: false,
         fiberCut: false,
+        termOpen: false,      // 1553-family missing terminator
+        noise: false,
+        termFrames: 0,        // terminator fault cadence counter (CAN and 1553 family)
+        noiseFrames: 0,
+        bcNode: FAMILY_1553.includes(b.protocol) ? busControllerOf(b, this.config.nodes) : null,
+        activeBc: FAMILY_1553.includes(b.protocol) ? busControllerOf(b, this.config.nodes) : null,
+        bcFail: null,         // { atSec, takeoverSec, pending, tookOver } while bc_fail:<bus> is active
         txCount: 0,
         errCount: 0,
         utilPct: 0,
@@ -128,6 +140,9 @@ export class BusSimEngine {
         isolated: false,
         babbling: false,
         shed: false,
+        noResp: false,        // no_resp:<id> — RT never answers on any channel
+        stubOpen: false,      // stub:<id> — stub open on both channels
+        gatewayFailed: false, // gateway_fail:<id>
         txCount: 0,
         rxCount: 0,
         errCount: 0,
@@ -180,11 +195,22 @@ export class BusSimEngine {
 
   _canSend(msg) {
     const n = this.nodeState.get(msg.src);
+    const bs = this.busState.get(msg.bus);
+    if (bs && this._busSilent(bs)) return false;
+    // a stubbed 1553 RT is still commanded by the BC (and times out); elsewhere a stubbed node just goes quiet
+    if (n?.stubOpen && !(bs && FAMILY_1553.includes(bs.protocol))) return false;
     return !!n && n.powered && !n.shed && !n.isolated && !(msg.requiresRadar && !this.plant.radarOn);
   }
 
+  // A 1553-family bus with a failed BC and no backup in control carries nothing.
+  _busSilent(bs) {
+    return !!bs.bcFail && !bs.bcFail.tookOver;
+  }
+
   // ── Fault Injection ────────────────────────────────────────────────────────
+  // Returns the new state, or false (changing nothing) for an id naming a bus/node this config lacks.
   toggleFault(faultId, forceState = null) {
+    if (!isValidFaultId(faultId, this.config, this.config.faults || [])) return false;
     const active = forceState !== null ? forceState : !this.activeFaults.has(faultId);
     if (active) this.activeFaults.add(faultId);
     else this.activeFaults.delete(faultId);
@@ -197,95 +223,92 @@ export class BusSimEngine {
   repairAllFaults() {
     this.activeFaults.clear();
     for (const bs of this.busState.values()) {
-      bs.channelAOk = true;
-      bs.channelBOk = bs.redundant !== false;
-      bs.activeChannel = 'A';
-      bs.loopCuts = 0;
-      bs.shortCanH = false;
-      bs.termAOk = true;
-      bs.termBOk = true;
       bs.tec = 0;
       bs.rec = 0;
       bs.canMode = 'ERROR-ACTIVE';
-      bs.switchFailed = false;
-      bs.fiberCut = false;
+      bs.bcFail = null;
+      bs.activeBc = bs.bcNode;
     }
-    for (const ns of this.nodeState.values()) {
-      ns.powered = true;
-      ns.isolated = false;
-      ns.babbling = false;
-      ns.shed = false;
-    }
+    for (const ns of this.nodeState.values()) ns.isolated = false;
+    this._applyFaultEffects();
     this._pushSystemLog('REPAIR', 'All faults cleared; redundant buses, self-healing loops, CAN counters & power rails restored.');
     this.emit('fault', { faultId: 'REPAIR_ALL', active: false });
   }
 
   _recomputeFaultEffects(changedId, active) {
+    this._applyFaultEffects();
+
+    const fDef = (this.config.faults || []).find(f => f.id === changedId);
+    if (changedId.startsWith('power_off:')) {
+      const nid = changedId.split(':')[1];
+      const n = this.nodeState.get(nid);
+      this._pushSystemLog(active ? 'FAULT' : 'CLEAR', `${n?.name || nid} ${active ? 'POWERED OFF' : 'power restored'}.`);
+    } else if (fDef) {
+      this._pushSystemLog(active ? 'FAULT' : 'CLEAR', `${fDef.label}: ${active ? fDef.effect : 'Cleared / nominal.'}`);
+    }
+  }
+
+  // Rebuild every bus and node fault flag from the active fault set. Legacy ids act on every bus of
+  // their protocol (see fault_catalog.js). Time-based state (BC failure, CAN counters) only changes
+  // when its fault starts or ends.
+  _applyFaultEffects() {
+    const wasShort = new Map();
     for (const bs of this.busState.values()) {
+      wasShort.set(bs.id, bs.shortCanH);
       bs.channelAOk = true;
       bs.channelBOk = bs.redundant !== false;
       bs.loopCuts = 0;
       bs.shortCanH = false;
       bs.termAOk = true;
+      bs.termOpen = false;
+      bs.noise = false;
       bs.switchFailed = false;
       bs.fiberCut = false;
-      if (!active && changedId === 'can_short') {
-        bs.tec = 0; bs.rec = 0; bs.canMode = 'ERROR-ACTIVE';
-      }
     }
     for (const ns of this.nodeState.values()) {
       ns.babbling = false;
       ns.shed = false;
+      ns.noResp = false;
+      ns.stubOpen = false;
+      ns.gatewayFailed = false;
       ns.powered = !this.activeFaults.has(`power_off:${ns.id}`);
       if (!this.activeFaults.has('babbler')) ns.isolated = false;
     }
 
-    const bus1553 = this._findBusByProtocol('1553B');
-    const bus3910 = this._findBusByProtocol('STANAG3910');
-    const busAs = this._findBusByProtocol('AS5643');
-    const busFc = this._findBusByProtocol('FC');
-    const busCan = this._findBusByProtocol('J1939') || this._findBusByProtocol('CAN11');
-    const busGbe = this._findBusByProtocol('GBE');
-    const bus818 = this._findBusByProtocol('ARINC818');
-    const bus1760 = this._findBusByProtocol('1760E');
-
-    if (this.activeFaults.has('cut_1553_a') && bus1553) {
-      bus1553.channelAOk = false;
-      if (bus1553.channelBOk) bus1553.activeChannel = 'B';
-    }
-    if (this.activeFaults.has('cut_1553_b') && bus1553) bus1553.channelBOk = false;
-    if (bus1553 && bus1553.channelAOk) bus1553.activeChannel = 'A';
-
-    if (this.activeFaults.has('cut_efabus_a') && bus3910) {
-      bus3910.channelAOk = false;
-      if (bus3910.channelBOk) bus3910.activeChannel = 'B';
-    }
-    if (this.activeFaults.has('cut_efabus_b') && bus3910) bus3910.channelBOk = false;
-    if (bus3910 && bus3910.channelAOk) bus3910.activeChannel = 'A';
-
-    if (busAs) {
-      if (this.activeFaults.has('as5643_cut1')) busAs.loopCuts++;
-      if (this.activeFaults.has('as5643_cut2')) busAs.loopCuts++;
-      busAs.activeChannel = busAs.loopCuts === 1 ? 'STBY' : 'A';
-    }
-
-    if (busFc) {
-      if (this.activeFaults.has('fc_sw_a')) {
-        busFc.channelAOk = false;
-        if (busFc.channelBOk) busFc.activeChannel = 'SW-B';
+    const bcFailBuses = new Set();
+    for (const [kind, target] of resolveFaultTargets(this.activeFaults, this.config)) {
+      const bs = this.busState.get(target);
+      const ns = this.nodeState.get(target);
+      switch (kind) {
+        case 'cut_a': if (bs) bs.channelAOk = false; break;
+        case 'cut_b': if (bs) bs.channelBOk = false; break;
+        case 'loop_cut': if (bs) bs.loopCuts++; break;
+        case 'term': if (bs) bs.termOpen = true; break;
+        case 'noise': if (bs) bs.noise = true; break;
+        case 'can_short': if (bs) bs.shortCanH = true; break;
+        case 'can_term': if (bs) bs.termAOk = false; break;
+        case 'switch_fail': if (bs) bs.switchFailed = true; break;
+        case 'fiber_cut': if (bs) bs.fiberCut = true; break;
+        case 'bc_fail': if (bs) bcFailBuses.add(bs.id); break;
+        case 'no_resp': if (ns) ns.noResp = true; break;
+        case 'stub': if (ns) ns.stubOpen = true; break;
+        case 'gateway_fail': if (ns) ns.gatewayFailed = true; break;
+        default: break;
       }
-      if (this.activeFaults.has('fc_sw_b')) busFc.channelBOk = false;
-      if (busFc.channelAOk) busFc.activeChannel = 'SW-A';
     }
 
-    if (this.activeFaults.has('can_short') && busCan) busCan.shortCanH = true;
-    if (this.activeFaults.has('can_term') && busCan) busCan.termAOk = false;
-    if (this.activeFaults.has('gbe_switch') && busGbe) busGbe.switchFailed = true;
-    if (this.activeFaults.has('fiber_cut') && bus818) bus818.fiberCut = true;
-    if (this.activeFaults.has('stores_cut') && bus1760) {
-      bus1760.channelAOk = false;
-      bus1760.channelBOk = false;
+    for (const bs of this.busState.values()) {
+      if (bs.protocol === 'AS5643') bs.activeChannel = bs.loopCuts === 1 ? 'STBY' : 'A';
+      else if (bs.protocol === 'FC') bs.activeChannel = !bs.channelAOk && bs.channelBOk ? 'SW-B' : 'SW-A';
+      else if (FAMILY_1553.includes(bs.protocol)) bs.activeChannel = !bs.channelAOk && bs.channelBOk ? 'B' : 'A';
+      // a terminator / noise fault that has ended starts its cadence afresh next time
+      if (bs.termAOk && !bs.termOpen) bs.termFrames = 0;
+      if (!bs.noise) bs.noiseFrames = 0;
+      if (wasShort.get(bs.id) && !bs.shortCanH) { bs.tec = 0; bs.rec = 0; bs.canMode = 'ERROR-ACTIVE'; }
+      if (bcFailBuses.has(bs.id) && !bs.bcFail) this._startBcFailure(bs);
+      else if (!bcFailBuses.has(bs.id) && bs.bcFail) { bs.bcFail = null; bs.activeBc = bs.bcNode; }
     }
+
     if (this.activeFaults.has('gwm_fail')) {
       const gwm = this.nodeState.get('gwm');
       if (gwm) gwm.powered = false;
@@ -299,27 +322,36 @@ export class BusSimEngine {
         if (ns.layer >= 2 && ns.sheddable !== false) ns.shed = true;
       }
     }
+  }
 
-    const fDef = (this.config.faults || []).find(f => f.id === changedId);
-    if (changedId.startsWith('power_off:')) {
-      const nid = changedId.split(':')[1];
-      const n = this.nodeState.get(nid);
-      this._pushSystemLog(active ? 'FAULT' : 'CLEAR', `${n?.name || nid} ${active ? 'POWERED OFF' : 'power restored'}.`);
-    } else if (fDef) {
-      this._pushSystemLog(active ? 'FAULT' : 'CLEAR', `${fDef.label}: ${active ? fDef.effect : 'Cleared / nominal.'}`);
+  // BC stops: the bus misses the next BC_TAKEOVER_MINORS minor frames, then a backup BC may take over.
+  _startBcFailure(bs) {
+    const nowUs = Math.round(this.simTime * 1e6);
+    const firstMissed = Math.ceil(nowUs / TIMING.MINOR_US);
+    bs.bcFail = {
+      atSec: this.simTime,
+      takeoverSec: (firstMissed + BC_TAKEOVER_MINORS) * TIMING.MINOR_US / 1e6,
+      pending: true, tookOver: false,
+    };
+    bs.activeBc = null;
+    this._pushSystemLog('BC FAIL', `BC FAILED: ${bs.name} silent (no Bus Controller is issuing commands).`, true);
+  }
+
+  _bcTakeover(bs, tsSec) {
+    bs.bcFail.pending = false;
+    const backup = bs.backupBc ? this.nodeState.get(bs.backupBc) : null;
+    if (backup && backup.powered && !backup.shed && !backup.isolated && !backup.stubOpen) {
+      bs.bcFail.tookOver = true;
+      bs.activeBc = backup.id;
+      this._pushSystemLog('BACKUP BC', `BACKUP BC ${backup.short || backup.name} TOOK CONTROL after ${BC_TAKEOVER_MINORS} missed minor frames; ${bs.name} schedule resumes.`, false, tsSec);
+    } else {
+      this._pushSystemLog('BC FAIL', `No backup BC available: ${bs.name} stays silent.`, true, tsSec);
     }
   }
 
-  _findBusByProtocol(proto) {
-    for (const bs of this.busState.values()) {
-      if (bs.protocol === proto) return bs;
-    }
-    return null;
-  }
-
-  _pushSystemLog(tag, text, isErr = false) {
+  _pushSystemLog(tag, text, isErr = false, ts = this.simTime) {
     this.log.unshift({
-      seq: ++this.frameSeq, ts: this.simTime, isSystem: true, tag, summary: text,
+      seq: ++this.frameSeq, ts, isSystem: true, tag, summary: text,
       ok: !isErr && tag !== 'FAULT', busId: 'SYS', protocol: 'SYS', src: 'SIM', dst: [],
     });
     if (this.log.length > MAX_LOG) this.log.length = MAX_LOG;
@@ -358,7 +390,8 @@ export class BusSimEngine {
   stepOneFrame() {
     let earliest = Infinity;
     for (const bs of this.busState.values()) {
-      earliest = Math.min(earliest, bs.scheduler.nextDueSec(this.simTime));
+      if (bs.bcFail?.pending) earliest = Math.min(earliest, bs.bcFail.takeoverSec);
+      if (!this._busSilent(bs)) earliest = Math.min(earliest, bs.scheduler.nextDueSec(this.simTime));
     }
     const delta = Number.isFinite(earliest) ? Math.max(0.002, earliest - this.simTime + 0.0002) : 0.025;
     this._advanceSim(delta, true);
@@ -406,10 +439,23 @@ export class BusSimEngine {
     }
 
     // Every bus decides its own exact transmit times; merge them into one time-ordered stream
+    // Frames stay open until every transaction (including gateway-forwarded copies) has been accounted.
+    const t1 = this.simTime;
     const due = [];
-    for (const bs of this.busState.values()) due.push(...bs.scheduler.collect(t0, this.simTime));
+    for (const bs of this.busState.values()) {
+      const tk = bs.bcFail?.pending ? bs.bcFail.takeoverSec : null;
+      if (tk !== null && tk <= t1) {
+        // split the window at the takeover so the resumed schedule starts on the minor-frame boundary
+        if (tk > t0) due.push(...bs.scheduler.collect(t0, tk, { close: false }));
+        this._bcTakeover(bs, tk);
+        due.push(...bs.scheduler.collect(Math.max(t0, tk), t1, { close: false }));
+      } else {
+        due.push(...bs.scheduler.collect(t0, t1, { close: false }));
+      }
+    }
     due.sort((a, b) => a.tsSec - b.tsSec);
     for (const d of due) this._transmitMessage(d.msg, spawnVisuals, false, d.tsSec);
+    for (const bs of this.busState.values()) bs.scheduler.closeFrames(t1);
     // logged after the frames so the line stays at the top of a long burst
     for (const bs of this.busState.values()) {
       for (const e of bs.scheduler.drainEvents()) {
@@ -478,18 +524,19 @@ export class BusSimEngine {
   }
 
   // Encode one message for its bus's protocol. Shared by live transmit and the load-time wire-time dry run.
-  _encodeFrame(bs, msg, srcNode, built, corruptError) {
+  _encodeFrame(bs, msg, srcNode, built, corruptError, noResponse = false) {
     let decoded;
     if (bs.protocol === '1553B') {
       decoded = encode1553({
         rt: built.rt ?? srcNode.rt ?? 1, tr: built.tr ?? 1, sa: built.sa ?? 1,
         dataWords: built.dataWords || [0], busChannel: bs.activeChannel,
         xfer: built.xfer ?? null, mc: built.mc ?? null, rt2: built.rt2 ?? null, sa2: built.sa2 ?? null,
-        corruptWordIdx: corruptError ? 1 : -1, corruptBitIdx: corruptError ? 5 : -1,
+        corruptWordIdx: corruptError ? 1 : -1, corruptBitIdx: corruptError ? 5 : -1, noResponse,
       });
     } else if (bs.protocol === 'ARINC429') {
       decoded = encodeArinc429({
         labelOctal: built.labelOctal ?? 0o203, sdi: built.sdi ?? 0, bnrValue: built.bnrValue ?? 0, ssm: built.ssm ?? 3,
+        corruptBitIdx: corruptError ? 14 : -1,
       });
     } else if (bs.protocol === 'J1939') {
       decoded = encodeJ1939({
@@ -512,6 +559,7 @@ export class BusSimEngine {
           consent: !!this.plant.masterArm,
         },
         busChannel: bs.activeChannel,
+        corruptWordIdx: corruptError ? 1 : -1, corruptBitIdx: corruptError ? 5 : -1, noResponse,
       });
     } else if (bs.protocol === 'STANAG3910') {
       decoded = encodeStanag3910({
@@ -519,7 +567,7 @@ export class BusSimEngine {
         hsWordCount: built.hsWordCount ?? 64, hsFc: built.hsFc ?? 0x04,
         hsDa: built.hsDa ?? 0x01, hsSa: built.hsSa ?? 0x05,
         hsWords: built.hsWords || [0x3910, 0x0040, 0x1234, 0x5678],
-        busChannel: bs.activeChannel,
+        busChannel: bs.activeChannel, corruptHs: corruptError, noResponse,
       });
     } else if (bs.protocol === 'AS5643') {
       decoded = encodeAs5643({
@@ -572,6 +620,9 @@ export class BusSimEngine {
     const srcNode = this.nodeState.get(msg.src);
     if (!bs || !srcNode || !srcNode.powered || srcNode.shed || srcNode.isolated) return;
     if (msg.requiresRadar && !this.plant.radarOn) return;
+    if (this._busSilent(bs)) return;   // failed BC, no backup in control: nobody issues commands
+    const is1553 = FAMILY_1553.includes(bs.protocol);
+    if (srcNode.stubOpen && !is1553) return;   // open stub: this node's frames never reach the bus
 
     let busBlocked = false;
     let isFailover = false;
@@ -586,6 +637,15 @@ export class BusSimEngine {
         bs.activeChannel = 'B'; isFailover = true;
       } else {
         bs.activeChannel = 'A';
+      }
+      if (!busBlocked && bs.termOpen && ++bs.termFrames % TERM_EVERY === 0) {
+        corruptError = true; errReason = `Missing bus terminator: reflection caused a parity error on Bus ${bs.activeChannel}`;
+      } else if (!busBlocked && bs.noise && ++bs.noiseFrames % NOISE_EVERY === 0) {
+        corruptError = true; errReason = `Noise burst: bit error (parity) on Bus ${bs.activeChannel}`;
+      }
+    } else if (bs.protocol === 'ARINC429') {
+      if (bs.noise && ++bs.noiseFrames % NOISE_EVERY === 0) {
+        corruptError = true; errReason = 'Noise burst: parity error in the 32-bit word';
       }
     } else if (bs.protocol === 'AS5643') {
       if (bs.loopCuts >= 2) {
@@ -621,6 +681,10 @@ export class BusSimEngine {
         bs.tec = Math.min(144, bs.tec + 8);
         corruptError = true; canErrType = 'CRC';
         errReason = `Missing 120Ω terminator reflection (CRC error, TEC=${bs.tec})`;
+      } else if (bs.noise && ++bs.noiseFrames % NOISE_EVERY === 0) {
+        bs.tec = Math.min(144, bs.tec + 8);
+        corruptError = true; canErrType = 'BIT';
+        errReason = `Noise burst: bit error (TEC=${bs.tec})`;
       } else {
         if (bs.tec > 0) bs.tec = Math.max(0, bs.tec - 1);
         if (bs.rec > 0) bs.rec = Math.max(0, bs.rec - 1);
@@ -636,8 +700,19 @@ export class BusSimEngine {
       bs.errCount++; srcNode.errCount++; return;
     }
 
+    // 1553 family: an RT that does not answer (no_resp) or cannot hear (stub open) times out the transaction
+    const rtDown = (id) => { const n = this.nodeState.get(id); return !!n && (n.noResp || n.stubOpen); };
+    const fromBc = msg.src === bs.bcNode || msg.src === bs.activeBc;
+    const noResp = is1553 && (rtDown(msg.src) || (fromBc && msg.dst.some(rtDown)));
+    if (noResp) {
+      const downId = rtDown(msg.src) ? msg.src : msg.dst.find(rtDown);
+      const dn = this.nodeState.get(downId);
+      errReason = `No response from ${dn.short || dn.name}${dn.rt !== undefined ? ` (RT ${dn.rt})` : ''} on Bus ${bs.activeChannel}: status timeout`;
+    }
+
     const built = msg.build(this.plant, this);
-    const decoded = this._encodeFrame(bs, msg, srcNode, built, corruptError);
+    const decoded = this._encodeFrame(bs, msg, srcNode, built, corruptError, noResp);
+    if (isGatewayCopy) bs.scheduler.recordExternal(msg, tsSec, decoded.wireUs);   // R9: target bus load + timeline
 
     const ok = decoded.ok && !corruptError;
     bs.txCount++;
@@ -646,7 +721,7 @@ export class BusSimEngine {
 
     const activeDests = msg.dst.filter(id => {
       const dn = this.nodeState.get(id);
-      return dn && dn.powered && !dn.shed;
+      return dn && dn.powered && !dn.shed && !dn.stubOpen;
     });
 
     // Optional signal delivery restriction: e.g. on Ford Ranger, cluster displays ONLY read HS-CAN3 forwarded copies!
@@ -692,12 +767,15 @@ export class BusSimEngine {
       bs.lastFrame = entry; // keep the decoder pointed at the data frame
     }
 
+    if (noResp) this._retryOtherChannel(bs, msg, srcNode, built, decoded, tsSec, spawnVisuals, isGatewayCopy);
+
     // Gateway forwarding (Layer 1->3 GbE/FC OR Automotive GWM HS-CAN1->HS-CAN3)
     if (ok && msg.gatewayForward && !isGatewayCopy) {
       const gw = msg.gatewayForward;
       const gwNode = this.nodeState.get(gw.viaNode);
       const targetBus = this.busState.get(gw.toBus);
-      if (gwNode && gwNode.powered && !gwNode.shed && targetBus && !targetBus.switchFailed) {
+      if (gwNode && gwNode.powered && !gwNode.shed && !gwNode.gatewayFailed && !gwNode.stubOpen
+        && targetBus && !targetBus.switchFailed) {
         this._transmitMessage({
           id: `${msg.id}_gw`,
           name: `GW→ ${msg.name}`,
@@ -733,6 +811,28 @@ export class BusSimEngine {
         }, spawnVisuals, true, tsSec);
       }
     }
+  }
+
+  // After a no-response the BC retries once on the other channel; the RT is still silent, so the message fails.
+  _retryOtherChannel(bs, msg, srcNode, built, first, tsSec, spawnVisuals, isGatewayCopy) {
+    const ch = bs.activeChannel;
+    const other = ch === 'A' ? 'B' : 'A';
+    if (!(other === 'A' ? bs.channelAOk : bs.channelBOk)) return;   // nowhere to retry
+    const ts = tsSec + (first.wireUs + TIMING.IMG_US) / 1e6;
+    this._pushSystemLog('RETRY', `RETRY on Bus ${other}: ${msg.name} got no response on Bus ${ch}.`, true, ts);
+    bs.activeChannel = other;
+    const decoded = this._encodeFrame(bs, msg, srcNode, built, false, true);
+    bs.activeChannel = ch;
+    bs.scheduler.recordExternal(msg, ts, decoded.wireUs);
+    bs.txCount++; bs.errCount++; srcNode.txCount++; srcNode.errCount++;
+    const errReason = `No response on Bus ${ch} or Bus ${other}: message failed`;
+    this._recordLog({
+      seq: ++this.frameSeq, ts, busId: bs.id, protocol: bs.protocol, busChannel: other,
+      msgId: msg.id, msgName: msg.name, src: msg.src, dst: [], ok: false, isError: true,
+      isFailover: other === 'B', isGateway: isGatewayCopy, isRetry: true,
+      errReason, headerLabel: decoded.headerLabel, summary: errReason,
+      decoded, signals: {}, wireUs: decoded.wireUs,
+    }, bs, spawnVisuals);
   }
 
   _recordLog(entry, bs, spawnVisuals) {

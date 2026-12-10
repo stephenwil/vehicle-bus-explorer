@@ -110,7 +110,7 @@ registerVehiclePack({
     { id: 'link16', name: 'Link 16 / JBCP / SATCOM', short: 'Link 16', layer: 3, primaryBus: 'gbe_caas', pos: [-1.4, 0.72, 0.0], powerDraw: 6, prov: 'pub', role: 'Off-board tactical datalink & Blue Force Tracker gateway.' },
   ],
   buses: [
-    { id: 'b1553_flt', name: 'Flight/Engine MIL-STD-1553B', protocol: '1553B', layer: 1, redundant: true, nodes: ['mc', 'afcs', 'fadec', 'ase'] },
+    { id: 'b1553_flt', name: 'Flight/Engine MIL-STD-1553B', protocol: '1553B', layer: 1, redundant: true, backupBc: 'afcs', nodes: ['mc', 'afcs', 'fadec', 'ase'] },
     { id: 'a429_nav', name: 'EGI / CNS ARINC 429', protocol: 'ARINC429', layer: 1, redundant: false, nodes: ['egi', 'mc', 'caas'] },
     { id: 'gbe_caas', name: 'CAAS Mission GbE Backbone', protocol: 'GBE', layer: 3, redundant: false, rateGbps: 1, nodes: ['mc', 'caas', 'link16'] },
     { id: 'a818_eoir', name: 'EO/IR ARINC 818 Optical', protocol: 'ARINC818', layer: 2, redundant: false, rateGbps: 3.1875, nodes: ['eoir', 'caas', 'mc'] },

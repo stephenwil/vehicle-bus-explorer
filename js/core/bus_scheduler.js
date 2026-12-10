@@ -232,7 +232,9 @@ class BusScheduler {
   // overrun notifications since the last call
   drainEvents() { const e = this.events; this.events = []; return e; }
 
-  collect(t0Sec, t1Sec) {
+  // close: false leaves frames ending by t1 open so recordExternal() can still add to them; the caller
+  // then calls closeFrames(t1Sec) once every transaction of the window has been accounted.
+  collect(t0Sec, t1Sec, { close = true } = {}) {
     const t1 = Math.round(t1Sec * 1e6);
     this._build(t1);
     const out = [];
@@ -246,9 +248,25 @@ class BusScheduler {
       if (r.over && !r.reported) { this.overruns++; this.events.push({ type: 'overrun', frame: r.n, usedUs: Math.round(r.used) }); }
       r.reported = true;
     }
-    this._closeFrames(t1);
+    if (close) this._closeFrames(t1);
     this.collectedUs = Math.max(this.collectedUs, t1);
     return out;
+  }
+
+  closeFrames(t1Sec) { this._closeFrames(Math.round(t1Sec * 1e6)); }
+
+  // Account a transaction this scheduler did not generate (e.g. a gateway-forwarded copy) in the bus load
+  // and frame timeline. It is not returned by collect(), so it is never transmitted twice.
+  recordExternal(msg, tsSec, wireUs) {
+    const us = Math.round(tsSec * 1e6), wire = Math.max(0, wireUs || 0);
+    if (this.kind === 'bc_frame') {
+      const r = this.bcRecs.find(x => x.startUs <= us && us < x.end);
+      if (!r) return;
+      r.txs.push({ name: msg.name || msg.id, msgId: msg.id, tsSec: us / 1e6, startUs: us - r.startUs, durUs: wire });
+      r.used += wire + TIMING.IMG_US;
+      return;
+    }
+    this._account({ msg, wire, startUs: us });
   }
 
   // earliest transaction time strictly after afterSec (Infinity if the bus carries nothing)

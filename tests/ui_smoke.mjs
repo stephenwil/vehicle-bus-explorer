@@ -39,6 +39,17 @@ try {
   await page.waitForTimeout(350);
   await page.screenshot({ path: path.join(outDir, 'qa_uh60_wire.png') });
 
+  // Faults pane: Vehicle, one section per bus, then Nodes; a generated fault toggles and stays visible
+  await page.click('#tabs button[data-tab="faults"]');
+  const groups = await page.$$eval('#faultGrid details.fault-sec', ds => ds.map(d => d.dataset.group));
+  if (groups[0] !== 'Vehicle' || groups[groups.length - 1] !== 'Nodes' || groups.length < 4) throw new Error(`fault groups: ${groups}`);
+  await page.click('#faultGrid details.fault-sec:nth-of-type(2) summary');
+  await page.click('#faultGrid button[data-fid^="cut_a:"]');
+  await page.waitForTimeout(250);
+  if (!(await page.isVisible('#faultGrid button.err-btn[data-fid^="cut_a:"]'))) throw new Error('generated fault did not toggle on');
+  await page.screenshot({ path: path.join(outDir, 'qa_faults.png') });
+  await page.click('#btnRepairAll');
+
   // 2. M1A2 SEPv3 + Trophy APS running full kill-chain scenario
   await page.goto(`http://127.0.0.1:${port}/?vehicle=abrams&variant=m1a2_sepv3_trophy&scenario=abrams_full_killchain`, { waitUntil: 'networkidle' });
   await page.waitForTimeout(850);

@@ -511,7 +511,7 @@ export function encode1760({
   station = 1, sa = 12, storeType = 'AGM-114R', headerWord = 0xA101,
   payloadWords = [0x0100, 0x0200, 0x0040],
   interlocks = { masterArm: true, wow: false, consent: true },
-  busChannel = 'A', corruptWordIdx = -1, corruptBitIdx = -1,
+  busChannel = 'A', corruptWordIdx = -1, corruptBitIdx = -1, noResponse = false,
 }) {
   const body = [headerWord & 0xFFFF, ...payloadWords.map(w => w & 0xFFFF)];
   const sum = body.reduce((a, b) => (a + b) & 0xFFFF, 0);
@@ -519,7 +519,7 @@ export function encode1760({
   const allData = [...body, checkword];
 
   const base = encode1553({
-    rt: station, tr: 0, sa, dataWords: allData, busChannel, corruptWordIdx, corruptBitIdx,
+    rt: station, tr: 0, sa, dataWords: allData, busChannel, corruptWordIdx, corruptBitIdx, noResponse,
   });
 
   const rxData = base.words.filter(w => w.type === 'DATA').map(w => w.word16);
@@ -528,18 +528,18 @@ export function encode1760({
 
   return {
     ...base, protocol: '1760E', station, storeType, headerWord, checkword, checkwordOk,
-    interlocks, ok: base.parityOk && checkwordOk,
-    headerLabel: `STA${station} ${storeType} W31=${hex(checkword, 4)}`,
+    interlocks, ok: base.parityOk && checkwordOk && !base.noResponse,
+    headerLabel: `STA${station} ${storeType} W31=${hex(checkword, 4)}${base.noResponse ? ' NO RESPONSE' : ''}`,
   };
 }
 
 // ── 6. STANAG 3910 (EFAbus — Eurofighter Typhoon) Codec ─────────────────────
 export function encodeStanag3910({
   lsRt = 5, lsSa = 26, hsWordCount = 32, hsFc = 0x04, hsDa = 0x01, hsSa = 0x05,
-  hsWords = [0x3910, 0x0020, 0xA5A5, 0x1234], busChannel = 'A', corruptHs = false,
+  hsWords = [0x3910, 0x0020, 0xA5A5, 0x1234], busChannel = 'A', corruptHs = false, noResponse = false,
 }) {
   // Low-Speed 1553B Action Word triggers the 20 Mbps High-Speed Optical Burst
-  const lsCmd = encode1553({ rt: lsRt, tr: 0, sa: lsSa, dataWords: [0x8000 | (hsWordCount & 0xFFF)], busChannel });
+  const lsCmd = encode1553({ rt: lsRt, tr: 0, sa: lsSa, dataWords: [0x8000 | (hsWordCount & 0xFFF)], busChannel, noResponse });
   const hsBytes = [hsFc & 0xFF, hsDa & 0xFF, hsSa & 0xFF];
   for (const w of hsWords) { hsBytes.push((w >> 8) & 0xFF, w & 0xFF); }
   const fcs = crc16Ccitt(hsBytes);
@@ -547,13 +547,14 @@ export function encodeStanag3910({
   if (corruptHs && rxBytes.length > 3) rxBytes[3] ^= 0x04;
   const rxFcs = crc16Ccitt(rxBytes);
   const fcsOk = (fcs === rxFcs);
-  const hsUs = ((hsWordCount * 16 + 72) / 20_000_000) * 1e6;
+  // no status from the RT means no high-speed burst follows the action word
+  const hsUs = noResponse ? 0 : ((hsWordCount * 16 + 72) / 20_000_000) * 1e6;
   const wireUs = lsCmd.wireUs + hsUs;
 
   return {
     protocol: 'STANAG3910', busChannel, lsCmd, lsRt, lsSa, hsFc, hsDa, hsSa,
-    hsWordCount, hsWords, fcs, rxFcs, fcsOk, ok: lsCmd.ok && fcsOk, wireUs, hsUs,
-    headerLabel: `LS RT${String(lsRt).padStart(2, '0')} → HS 20M (${hsWordCount}W) [${busChannel}]`,
+    hsWordCount, hsWords, fcs, rxFcs, fcsOk, ok: lsCmd.ok && fcsOk, wireUs, hsUs, noResponse: !!noResponse,
+    headerLabel: `LS RT${String(lsRt).padStart(2, '0')} → HS 20M (${hsWordCount}W) [${busChannel}]${noResponse ? ' NO RESPONSE' : ''}`,
   };
 }
 

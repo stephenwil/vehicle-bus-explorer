@@ -63,7 +63,7 @@ registerVehiclePack({
   ],
   buses: [
     { id: 'efa_atk', name: 'Attack STANAG 3910 (EFAbus)', protocol: 'STANAG3910', layer: 2, redundant: true, nodes: ['ac', 'captor', 'dass', 'mhdd', 'acs'] },
-    { id: 'b1553_fcs', name: 'Quad FCS / EJ200 MIL-STD-1553B', protocol: '1553B', layer: 1, redundant: true, nodes: ['fcc', 'ej200', 'ac'] },
+    { id: 'b1553_fcs', name: 'Quad FCS / EJ200 MIL-STD-1553B', protocol: '1553B', layer: 1, redundant: true, backupBc: 'ac', nodes: ['fcc', 'ej200', 'ac'] },
     { id: 'b1760_sms', name: 'Armament MIL-STD-1760E', protocol: '1760E', layer: 2, redundant: true, nodes: ['acs', 'ac'] },
     { id: 'a429_ucs', name: 'Utilities & Fuel ARINC 429', protocol: 'ARINC429', layer: 1, redundant: false, nodes: ['ucs', 'fcc', 'mhdd'] },
   ],

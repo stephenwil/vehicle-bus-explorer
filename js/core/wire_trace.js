@@ -82,7 +82,7 @@ function traceStanag(d) {
   const lsEnd = add1553(b, d.lsCmd, 0);
   const optUs = d.hsUs; // encoder value is the single source of truth
   b.level(lsEnd, lsEnd + optUs, 0); // no electrical activity while the optical burst runs
-  b.field(lsEnd, lsEnd + optUs, 'optical', 'HS burst', `${d.hsWordCount} words`, d.fcsOk === false);
+  if (optUs > 0) b.field(lsEnd, lsEnd + optUs, 'optical', 'HS burst', `${d.hsWordCount} words`, d.fcsOk === false);
   return finish(b, 'bits', lsEnd + optUs);
 }
 
