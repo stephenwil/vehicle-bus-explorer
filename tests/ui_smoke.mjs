@@ -30,6 +30,22 @@ try {
   await page.waitForTimeout(900);
   await page.screenshot({ path: path.join(outDir, 'qa_uh60.png') });
 
+  // MFD page keys: every page draws, and BUS is last; then a dual 1553 cut raises red WARNINGs
+  const mfdPages = await page.$$eval('#mfdPages button[data-page]', bs => bs.map(b => b.dataset.page));
+  if (mfdPages.join() !== 'FLT,ENG,FUEL,NAV,SMS,BUS') throw new Error(`UH-60 MFD pages: ${mfdPages}`);
+  for (const pg of mfdPages) {
+    await page.click(`#mfdPages button[data-page="${pg}"]`);
+    await page.waitForTimeout(200);
+    if (!(await page.isVisible(`#mfdPages button.on[data-page="${pg}"]`))) throw new Error(`MFD page ${pg} not selected`);
+    await page.screenshot({ path: path.join(outDir, `qa_mfd_${pg.toLowerCase()}.png`), clip: await page.$eval('#mfdCanvas', c => { const r = c.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; }) });
+  }
+  if (await page.$('#cwPanel .cw-WARNING')) throw new Error('healthy UH-60 shows a WARNING');
+  await page.evaluate(() => { window.__vbe.sim.toggleFault('cut_1553_a', true); window.__vbe.sim.toggleFault('cut_1553_b', true); });
+  await page.waitForTimeout(1600);
+  if (!(await page.$('#cwPanel .cw-WARNING'))) throw new Error('dual 1553 cut raised no WARNING in the panel');
+  await page.screenshot({ path: path.join(outDir, 'qa_cw_panel.png') });
+  await page.evaluate(() => window.__vbe.sim.repairAllFaults());
+
   // Click through tabs on UH-60
   for (const tab of ['controls', 'log', 'decoder', 'wire', 'inspector', 'faults', 'scenarios']) {
     await page.click(`#tabs button[data-tab="${tab}"]`);

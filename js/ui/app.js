@@ -6,7 +6,8 @@ import { BUS_META, PROV_META } from '../core/bus_protocols.js';
 import { BusSimEngine } from '../core/sim_engine.js';
 import { getVehiclePack, listVehiclePacks } from '../vehicles/index.js';
 import { BusViewport3D } from '../scene/viewport.js';
-import { renderCrewDisplay } from './display_canvas.js';
+import { renderCrewDisplay, displayPages } from './display_canvas.js';
+import { computeWarnings } from '../core/warnings.js';
 import { renderFrameDecoder, resetDecoderFlip } from './decoder_view.js';
 import { renderWireAndTiming, scopeZoom, scopePan } from './wire_scope.js';
 
@@ -19,6 +20,7 @@ const qs = new URLSearchParams(location.search);
 let currentPackId = qs.get('vehicle') && packs.some(p => p.id === qs.get('vehicle')) ? qs.get('vehicle') : 'uh60';
 let currentVariantId = qs.get('variant') || null;
 let activeTab = 'display';
+let mfdPage = null;   // current MFD page; falls back to the domain's primary page when not offered
 let selectedNodeId = null;
 let selectedBusId = null;
 let logFilterProto = 'ALL';
@@ -106,7 +108,33 @@ function loadActiveVehicle(resetScenario = true) {
   renderBusLog(true);
   renderDecoder();
   renderWire();
-  renderCrewDisplay($('mfdCanvas'), $('freshBody'), sim);
+  if (!displayPages(sim.config.pack.domain).includes(mfdPage)) mfdPage = displayPages(sim.config.pack.domain)[0];
+  renderMfdPages();
+  renderDisplay();
+}
+
+// ── Bus-Fed MFD, Page Keys & Caution/Warning Panel ───────────────────────────
+function renderMfdPages() {
+  $('mfdPages').innerHTML = displayPages(sim.config.pack.domain)
+    .map(pg => `<button type="button" data-page="${pg}" class="${pg === mfdPage ? 'on' : ''}">${pg}</button>`).join('');
+  $('mfdPages').querySelectorAll('button[data-page]').forEach(btn => {
+    btn.onclick = () => { mfdPage = btn.dataset.page; renderMfdPages(); renderDisplay(); };
+  });
+}
+
+const escAttr = (t) => String(t).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+let lastCwHtml = '';
+function renderWarnings() {
+  const list = computeWarnings(sim);
+  const html = list.length === 0
+    ? '<div class="cw-none">NO ACTIVE CAUTIONS OR WARNINGS</div>'
+    : list.map(w => `<div class="cw cw-${w.level}" title="${w.level} · source: ${escAttr(w.source)}">${escAttr(w.level)}: ${escAttr(w.text)}</div>`).join('');
+  if (html !== lastCwHtml) { $('cwPanel').innerHTML = html; lastCwHtml = html; }   // stable DOM keeps hover tooltips
+}
+
+function renderDisplay() {
+  renderCrewDisplay($('mfdCanvas'), $('freshBody'), sim, mfdPage);
+  renderWarnings();
 }
 
 // ── Bus Legend (Interactive 3D Layer Toggles) ────────────────────────────────
@@ -139,7 +167,7 @@ function showTab(tab) {
   if (tab === 'decoder') renderDecoder();
   if (tab === 'wire') renderWire();
   if (tab === 'inspector') renderInspector();
-  if (tab === 'display') renderCrewDisplay($('mfdCanvas'), $('freshBody'), sim);
+  if (tab === 'display') renderDisplay();
 }
 
 document.querySelectorAll('#tabs button').forEach(b => {
@@ -456,7 +484,7 @@ $('btnStep').onclick = () => {
   }
   sim.stepOneFrame();
   renderBusLog(true);
-  renderCrewDisplay($('mfdCanvas'), $('freshBody'), sim);
+  renderDisplay();
   renderWire();
 };
 $('btnXray').onclick = () => {
@@ -516,7 +544,7 @@ function frame(now) {
     const faultsCount = sim.activeFaults.size;
     $('hudStats').innerHTML = `t=${sim.simTime.toFixed(1)}s · <b>${totalTx}</b> frames · ${totalErr ? `<span style="color:#f87171">${totalErr} err</span>` : '0 err'} · ${faultsCount ? `<span style="color:#fbbf24">${faultsCount} fault(s)</span>` : 'NOMINAL'}`;
 
-    if (activeTab === 'display') renderCrewDisplay($('mfdCanvas'), $('freshBody'), sim);
+    if (activeTab === 'display') renderDisplay();
     else if (activeTab === 'log') renderBusLog(false);
     else if (activeTab === 'wire') renderWire();
     else if (activeTab === 'inspector') renderInspector();

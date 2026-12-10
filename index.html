@@ -192,6 +192,21 @@ table.t .d { font-family: var(--sans); color: var(--ink2); font-size: 11px; }
 .b-eof { background: #1e293b; color: #64748b; }
 .code-box { background: #070d18; border: 1px solid #1c2c46; border-radius: 5px; padding: 7px; font: 10.5px var(--mono); color: #93c5fd; overflow-x: auto; margin: 6px 0 0; }
 
+/* MFD page keys & caution/warning panel */
+.mfd-pages { display: flex; gap: 4px; margin-top: 6px; }
+.mfd-pages button {
+  flex: 1; background: #0b1628; border: 1px solid #24395c; color: #93c5fd; border-radius: 4px;
+  padding: 4px 0; font: 700 10.5px var(--mono); cursor: pointer;
+}
+.mfd-pages button:hover { background: #142642; }
+.mfd-pages button.on { background: #1c365e; border-color: var(--accent); color: #e0f2fe; }
+.cw-panel { display: flex; flex-direction: column; gap: 3px; }
+.cw { font: 700 11px var(--mono); padding: 4px 8px; border-radius: 4px; border: 1px solid; cursor: help; }
+.cw-WARNING { background: rgba(239, 68, 68, 0.2); border-color: #ef4444; color: #fca5a5; }
+.cw-CAUTION { background: rgba(245, 158, 11, 0.18); border-color: #f59e0b; color: #fde68a; }
+.cw-ADVISORY { background: rgba(34, 211, 238, 0.12); border-color: #22d3ee; color: #a5f3fc; }
+.cw-none { font: 600 11px var(--mono); color: #4ade80; }
+
 /* Wire & Timing */
 .bus-row { border: 1px solid #1c2c46; border-radius: 6px; padding: 7px 8px; margin-bottom: 6px; cursor: pointer; background: #0c1424; }
 .bus-row.sel { border-color: var(--accent); background: #11213a; }
@@ -298,6 +313,11 @@ canvas.panel-cv { width: 100%; height: auto; display: block; border-radius: 6px;
           <div class="card">
             <h3>Bus-Fed Crew Display (Draws Only Received Packets)</h3>
             <canvas id="mfdCanvas" class="panel-cv" width="440" height="220"></canvas>
+            <div id="mfdPages" class="mfd-pages"></div>
+          </div>
+          <div class="card">
+            <h3>Caution / Warning Panel</h3>
+            <div id="cwPanel" class="cw-panel"></div>
           </div>
           <div class="card">
             <h3>Signal Freshness Table</h3>
